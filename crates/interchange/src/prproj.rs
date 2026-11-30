@@ -1056,8 +1056,81 @@ pub(crate) fn frame_rect(s: Option<&str>) -> Option<(u32, u32)> {
 }
 
 /// Ticks per frame → frame rate (exact: 8 467 200 000 → 30, 10 594 584 000 → 24000/1001).
+///
+/// Premiere writes a frame's length in whole ticks, so a rate whose frame is not a whole number
+/// of ticks is cut short (2997/100 fps is 8 475 675 675.7 ticks, written 8 475 675 675), and a
+/// clip it measures at an odd rate has an odd length (8 475 650 266: 29.970 09 fps). Read back
+/// exactly, such a length is a rate with eleven-digit terms, which no sequence can have. It is
+/// read as the simplest rate whose frame, cut to whole ticks, is that length (2997/100;
+/// 760 521/25 376).
 pub(crate) fn rate_of(ticks_per_frame: i64) -> Option<FrameRate> {
-    (ticks_per_frame > 0 && TICKS_PER_SECOND / ticks_per_frame <= 1000).then(|| FrameRate::new(TICKS_PER_SECOND, ticks_per_frame))
+    if ticks_per_frame <= 0 || TICKS_PER_SECOND / ticks_per_frame > 1000 {
+        return None;
+    }
+    let fits = |r: FrameRate| r.num <= i64::from(u32::MAX) && r.den <= i64::from(u32::MAX);
+    let exact = FrameRate::new(TICKS_PER_SECOND, ticks_per_frame);
+    // The rates whose frame is this many whole ticks lie above ticks / (length + 1) and up to
+    // ticks / length. The simplest fraction between two numbers: the next whole number if one
+    // lies between, else their shared whole part plus one over the simplest fraction between
+    // the reciprocals of what is left (where the ends, and which of them is allowed, swap).
+    let ticks = i128::from(TICKS_PER_SECOND);
+    let (mut low, mut high) = ((ticks, i128::from(ticks_per_frame) + 1), (ticks, i128::from(ticks_per_frame)));
+    let mut low_allowed = false;
+    let mut terms = Vec::new();
+    for _ in 0..64 {
+        let whole = low.0 / low.1;
+        let low_is_whole = whole * low.1 == low.0;
+        if low_is_whole && low_allowed {
+            terms.push(whole);
+            break;
+        }
+        let above = (whole + 1) * high.1;
+        if high.0 > above || (high.0 == above && !low_allowed) {
+            terms.push(whole + 1);
+            break;
+        }
+        if low_is_whole {
+            // (nothing simple just above a whole number: the exact rate, below)
+            terms.clear();
+            break;
+        }
+        terms.push(whole);
+        (low, high) = ((high.1, high.0 - whole * high.1), (low.1, low.0 - whole * low.1));
+        low_allowed = !low_allowed;
+        if low.1 <= 0 || high.1 <= 0 {
+            terms.clear();
+            break;
+        }
+    }
+    let simplest = terms.iter().rev().fold((1i128, 0i128), |(n, d), &term| (term * n + d, n));
+    if let (Ok(num), Ok(den)) = (i64::try_from(simplest.0), i64::try_from(simplest.1)) {
+        let rate = FrameRate { num, den };
+        let same_frame = num > 0 && den > 0 && ticks * simplest.1 / simplest.0 == i128::from(ticks_per_frame);
+        if same_frame && fits(rate) && (!fits(exact) || den < exact.den) {
+            return Some(rate);
+        }
+    }
+    if fits(exact) {
+        return Some(exact);
+    }
+    // none that a sequence can have: the closest rate with terms that fit (the continued
+    // fraction of the exact rate, as far as it goes)
+    let (mut a, mut b) = (ticks, i128::from(ticks_per_frame));
+    let (mut before, mut last) = ((0i128, 1i128), (1i128, 0i128));
+    let mut closest = None;
+    while b != 0 {
+        let q = a / b;
+        let next = (q * last.0 + before.0, q * last.1 + before.1);
+        let (Ok(num), Ok(den)) = (i64::try_from(next.0), i64::try_from(next.1)) else { break };
+        let rate = FrameRate { num, den };
+        if num <= 0 || den <= 0 || !fits(rate) {
+            break;
+        }
+        closest = Some(rate);
+        (before, last) = (last, next);
+        (a, b) = (b, a % b);
+    }
+    closest
 }
 
 /// Clip ▸ Audio Gain of a clip (`Gain`, linear) in dB; 0 without one.

@@ -414,6 +414,25 @@ fn rates_from_ticks_per_frame_are_exact() {
     assert_eq!(frame_rect(Some("10,10,5,5")), None);
 }
 
+/// A frame length that is not a divisor of the tick rate (a stock clip Premiere Pro 2027 measured
+/// at 29.970 09 fps: 8 475 650 266 ticks) read back exactly is a rate with eleven-digit terms, and
+/// opening the project failed: "invalid imported sequence settings".
+#[test]
+fn a_frame_length_cut_to_whole_ticks_is_the_simplest_rate_that_gives_it() {
+    assert_eq!(rate_of(8_475_650_266), Some(FrameRate { num: 760_521, den: 25_376 }));
+    // 29.97 as 2997/100 and 23.98 as 1199/50: their frames are cut to whole ticks
+    assert_eq!(rate_of(254_016_000_000 * 100 / 2997), Some(FrameRate { num: 2997, den: 100 }));
+    assert_eq!(rate_of(254_016_000_000 * 50 / 1199), Some(FrameRate { num: 1199, den: 50 }));
+    for ticks in [8_475_650_266, 4_237_825_133, 8_475_650_267, 7_777_777_777, 254_016_001, 999_999_999_989] {
+        let rate = rate_of(ticks).unwrap();
+        assert_eq!(254_016_000_000 * i128::from(rate.den) / i128::from(rate.num), i128::from(ticks), "{rate:?}");
+        let settings = filmcraft_project::SequenceSettings { frame_rate: rate, ..Default::default() };
+        assert!(settings.validate().is_ok(), "{ticks} ticks a frame: {rate:?}");
+        let fps = 254_016_000_000.0 / ticks as f64;
+        assert!((rate.as_f64() - fps).abs() < 1e-6 * fps, "{ticks} ticks a frame: {rate:?}");
+    }
+}
+
 #[test]
 fn two_media_objects_for_one_file_become_one_item() {
     // the audio clip's source points at a second Media object with the same file

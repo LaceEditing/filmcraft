@@ -141,6 +141,12 @@ committed).
   `PreviewItems` = cached renders) → `VideoClipTrack` / `AudioClipTrack` →
   `ClipTrack/ClipItems/TrackItems` and `ClipTrack/TransitionItems/TrackItems`. Premiere allows
   clips to overlap on a track; FilmCraft cannot, so the importer moves such a clip to a free track.
+- A `FrameRate` is the frame's length in whole ticks. A rate whose frame is not a whole number of
+  ticks is cut short (2997/100 fps: 8 475 675 675), and a clip Premiere measures at an odd rate
+  has an odd length (a stock clip in a project Premiere Pro 2027 saved: 8 475 650 266, 29.970 09
+  fps). Read back exactly these are rates with ten- and eleven-digit terms; the second is one no
+  sequence can have, and the project did not open. The length is read as the simplest rate whose
+  frame, cut to whole ticks, is that length (2997/100; 760 521/25 376).
 - A clip: `ClipTrackItem/TrackItem/Start` (absent = 0) and `End`; `SubClip` (`Name`,
   `MasterClip`) → `Clip` → `Clip/InPoint`, `OutPoint`, optional `PlaybackSpeed` (negative =
   reversed); `FrameHold` = 4 with `FrameHoldStart` (media ticks) is a hold on that frame.
