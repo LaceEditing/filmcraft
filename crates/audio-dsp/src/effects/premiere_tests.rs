@@ -447,6 +447,62 @@ fn click_remover_repairs_clicks() {
     assert!(db(after / before) < -20.0, "error {before} → {after}");
 }
 
+/// On tonal audio a click is filled from the model so well that nothing of it is left (Premiere
+/// Pro 2027 leaves -77 dBFS on average; FilmCraft's earlier cross-fade over about 26 samples left
+/// -35 to -62): least-squares AR interpolation over the click's own samples.
+#[test]
+fn click_remover_fills_a_click_on_a_tone_from_the_model() {
+    let n = SR as usize * 2;
+    let clean = sine(440.0, 0.25, SR as f64, n, 0.0);
+    let mut dirty = clean.clone();
+    let at: Vec<usize> = (0..12).map(|k| 5000 + k * 6007).collect();
+    for (k, &i) in at.iter().enumerate() {
+        for j in 0..1 + k % 4 {
+            dirty[i + j] += if k % 2 == 0 { 0.6 } else { -0.5 };
+        }
+    }
+    for threshold in [30.0, 50.0] {
+        let mut e = fx("click_remover", &[("threshold", threshold), ("complexity", 56.0)]);
+        let lat = e.latency();
+        let (y, _) = run(e.as_mut(), &dirty, &dirty);
+        for &i in &at {
+            let worst = (i - 50..i + 60).map(|t| (y[t + lat] - clean[t]).abs()).fold(0.0f32, f32::max);
+            assert!(worst < 1e-4, "threshold {threshold}, click at {i}: {worst}");
+        }
+    }
+}
+
+/// In noise, Threshold sets how small a click is caught, as in Premiere Pro 2027 (its renders of
+/// clicks in white noise: Threshold 50 catches clicks from 8 x the noise's level, Threshold 30
+/// most from about 6 x; FilmCraft with this rule: within 0.6 dB of its mean remains). Before,
+/// FilmCraft caught none below about 13 x. Clean noise is left exactly as it is.
+#[test]
+fn click_remover_threshold_sets_the_smallest_click_caught_in_noise() {
+    let n = SR as usize * 2;
+    let clean = noise(21, n, 0.1);
+    let rms = (clean.iter().map(|v| (v * v) as f64).sum::<f64>() / n as f64).sqrt() as f32;
+    let left = |threshold: f32, size: f32| -> f64 {
+        let mut dirty = clean.clone();
+        let at: Vec<usize> = (0..12).map(|k| 4000 + k * 7001).collect();
+        for &i in &at {
+            dirty[i] += size * rms;
+        }
+        let mut e = fx("click_remover", &[("threshold", threshold)]);
+        let lat = e.latency();
+        let (y, _) = run(e.as_mut(), &dirty, &dirty);
+        // the clicks' mean remaining size, in units of the noise's level
+        at.iter().map(|&i| ((y[i + lat] - clean[i]).abs() / rms) as f64).sum::<f64>() / at.len() as f64
+    };
+    assert!(left(30.0, 8.0) < 2.5, "30, 8x: {}", left(30.0, 8.0));
+    assert!(left(50.0, 10.0) < 2.5, "50, 10x: {}", left(50.0, 10.0));
+    assert!(left(50.0, 4.0) > 3.0, "50, 4x: {}", left(50.0, 4.0));
+    // nothing in clean noise is taken for a click
+    let mut e = fx("click_remover", &[("threshold", 30.0)]);
+    let lat = e.latency();
+    let (y, _) = run(e.as_mut(), &clean, &clean);
+    assert!((lat..n).all(|i| y[i] == clean[i - lat]), "clean noise was changed");
+}
+
 #[test]
 fn channel_and_stereo_tools() {
     let n = 4800;

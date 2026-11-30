@@ -3,11 +3,15 @@
 //!
 //! Textbook method (Vaseghi & Rayner style): per 512-sample block an order-`p` LPC model is fitted
 //! (autocorrelation + Levinson–Durbin over a Hann-windowed 1152-sample analysis span); samples
-//! whose prediction error exceeds `k·σ` (σ from the median absolute residual) mark a click,
-//! nearby marks are merged, and each region is re-synthesised by forward prediction from the
-//! clean past and backward prediction from the future, cross-faded. Regions longer than the
-//! maximum click length are left alone (they are transients, not clicks). Latency is one block
-//! plus the look-ahead.
+//! whose forward and backward prediction errors both exceed `k·σ` (σ from the median absolute
+//! residual) mark a click, nearby marks are merged, and each region (with a sample of margin) is
+//! filled by least-squares AR interpolation (Janssen, Veldhuis & Vries); the model is fitted again
+//! to the repaired span and the clicks filled again. Regions longer than the maximum click length
+//! are left alone (they are transients, not clicks). Latency is one block plus the look-ahead.
+//!
+//! Premiere Pro 2027's Automatic Click Remover replaces only a click's own samples and nearly
+//! perfectly on tonal audio (its renders of clicks on a tone and a chord: -77 dBFS left on
+//! average); the earlier forward/backward cross-fade over about 26 samples left -42 to -49.
 
 use crate::{AudioEffect, ParamSpec, ParamValues, Unit, block_len, param_plumbing};
 
@@ -102,9 +106,12 @@ impl ClickRemover {
     }
     fn apply_params(&mut self, _snap: bool) {}
 
-    /// Detection factor k (residual outliers above k·σ are clicks).
+    /// Detection factor k (residual outliers above k·σ are clicks): Premiere Pro 2027's
+    /// sensitivity, from its renders of clicks in white noise (Threshold 30 catches clicks from
+    /// about 4.3 σ, Threshold 50 from about 5.2 σ, σ as measured here). Before, 4 + 0.2 x
+    /// Threshold caught none of them (10 and 14 σ).
     fn k(&self) -> f32 {
-        4.0 + 0.2 * self.pv.v("threshold")
+        3.0 + 0.045 * self.pv.v("threshold")
     }
     fn order(&self) -> usize {
         (8.0 + 24.0 * (self.pv.v("complexity") - 1.0) / 99.0).round() as usize
@@ -113,93 +120,181 @@ impl ClickRemover {
         (16.0 + 48.0 * (self.pv.v("complexity") - 1.0) / 99.0).round() as usize
     }
 
+    /// Find the clicks of the block being finished and repair them. A sample is a click where
+    /// both the forward and the backward prediction errors are outliers (a click inflates the
+    /// forward error for the `p` samples after it and the backward one for the `p` before it, so
+    /// only the click itself is both); each click (with a sample of margin) is filled by
+    /// least-squares AR interpolation ([`lsar`]). The model is then fitted again to the repaired
+    /// span and the clicks filled again from it (the first model saw the clicks).
     fn analyse(c: &mut Chan, s: &mut Scratch, p: usize, k: f32, max_len: usize) -> usize {
-        let buf = &mut c.buf;
-        for i in 0..SPAN {
-            s.xw[i] = (buf[i] * s.win[i]) as f64;
-        }
+        let original = c.buf.clone();
         let mut a = [0.0f64; MAX_ORDER + 1];
-        if !lpc(&s.xw, p, &mut a) {
+        if !Self::model(&c.buf, s, p, &mut a) {
             return 0;
         }
-        // Prediction residual over the span.
-        for n in 0..SPAN {
-            s.resid[n] = if n < p {
-                0.0
-            } else {
-                let mut pred = 0.0f64;
-                for j in 1..=p {
-                    pred += a[j] * buf[n - j] as f64;
-                }
-                (buf[n] as f64 - pred) as f32
-            };
-        }
-        for n in 0..SPAN {
-            s.sorted[n] = s.resid[n].abs();
-        }
-        let valid = &mut s.sorted[p..];
-        let mid = valid.len() / 2;
-        valid.select_nth_unstable_by(mid, |x, y| x.total_cmp(y));
-        let sigma = valid[mid] / 0.6745;
-        if sigma <= 1e-9 {
+        let regions = Self::detect(&c.buf, s, &a, p, k, max_len);
+        if regions.is_empty() {
             return 0;
+        }
+        for &(start, end) in &regions {
+            lsar(&mut c.buf, &a, p, start, end);
+        }
+        // the model of the repaired span, and the clicks filled again from the original samples
+        if Self::model(&c.buf, s, p, &mut a) {
+            c.buf.copy_from_slice(&original);
+            for &(start, end) in &regions {
+                lsar(&mut c.buf, &a, p, start, end);
+            }
+        }
+        regions.len()
+    }
+
+    /// The order-`p` model of the (Hann-windowed) span into `a`; `false` for silence.
+    fn model(buf: &[f32], s: &mut Scratch, p: usize, a: &mut [f64; MAX_ORDER + 1]) -> bool {
+        for ((xw, &x), &w) in s.xw.iter_mut().zip(buf).zip(&s.win) {
+            *xw = (x * w) as f64;
+        }
+        lpc(&s.xw, p, a)
+    }
+
+    /// The click regions (`start..end` in the span) of the block being finished.
+    fn detect(buf: &[f32], s: &mut Scratch, a: &[f64; MAX_ORDER + 1], p: usize, k: f32, max_len: usize) -> Vec<(usize, usize)> {
+        // forward residual (from the past) in `resid`, backward (from the future) in `sorted`
+        let predict = |n: usize, forward: bool| -> f32 {
+            let mut pred = 0.0f64;
+            for j in 1..=p {
+                let i = if forward { n - j } else { n + j };
+                pred += a[j] * buf[i] as f64;
+            }
+            (buf[n] as f64 - pred) as f32
+        };
+        for n in 0..SPAN {
+            s.resid[n] = if n >= p { predict(n, true) } else { 0.0 };
+        }
+        let mut magnitudes: Vec<f32> = s.resid[p..].iter().map(|v| v.abs()).collect();
+        let mid = magnitudes.len() / 2;
+        if magnitudes.is_empty() {
+            return Vec::new();
+        }
+        magnitudes.select_nth_unstable_by(mid, |x, y| x.total_cmp(y));
+        let sigma = magnitudes[mid] / 0.6745;
+        if sigma.is_nan() || sigma <= 1e-9 {
+            return Vec::new();
+        }
+        for n in 0..SPAN {
+            s.sorted[n] = if n + p < SPAN { predict(n, false) } else { 0.0 };
         }
         let thr = k * sigma;
-        s.marks.iter_mut().for_each(|m| *m = false);
+        for n in 0..SPAN {
+            s.marks[n] = n >= p && n + p < SPAN && s.resid[n].abs() > thr && s.sorted[n].abs() > thr;
+        }
+        let mut regions = Vec::new();
         let mut n = CONTEXT;
-        let mut repaired = 0;
         while n < CONTEXT + BLOCK {
-            if s.resid[n].abs() <= thr {
+            if !s.marks[n] {
                 n += 1;
                 continue;
             }
-            // Group outliers separated by ≤ 4 samples.
+            // marks up to two samples apart are one click
             let first = n;
             let mut last = n;
             let mut m = n + 1;
-            while m < SPAN - p && m <= last + 4 {
-                if s.resid[m].abs() > thr {
+            while m < SPAN && m <= last + 3 {
+                if s.marks[m] {
                     last = m;
                 }
                 m += 1;
             }
-            let start = first.saturating_sub(2).max(p);
-            let end = (last + 3).min(SPAN - p - 1);
             n = last + 1;
-            if end <= start || end - start > max_len {
-                continue;
+            let start = first.saturating_sub(1).max(p);
+            let end = (last + 2).min(SPAN - p);
+            if end > start && end - start <= max_len {
+                regions.push((start, end));
             }
-            // Forward prediction from the (clean) past.
-            let len = end - start;
-            let mut fwd = [0.0f32; 80];
-            let mut bwd = [0.0f32; 80];
-            for t in 0..len {
-                let i = start + t;
-                let mut pred = 0.0f64;
-                for j in 1..=p {
-                    let v = if i - j >= start { fwd[i - j - start] } else { buf[i - j] };
-                    pred += a[j] * v as f64;
-                }
-                fwd[t] = pred as f32;
-            }
-            // Backward prediction from the future (stationary AR: same coefficients reversed).
-            for t in (0..len).rev() {
-                let i = start + t;
-                let mut pred = 0.0f64;
-                for j in 1..=p {
-                    let v = if i + j < end { bwd[i + j - start] } else { buf[i + j] };
-                    pred += a[j] * v as f64;
-                }
-                bwd[t] = pred as f32;
-            }
-            for t in 0..len {
-                let w = (t + 1) as f32 / (len + 1) as f32;
-                buf[start + t] = (1.0 - w) * fwd[t] + w * bwd[t];
-            }
-            repaired += 1;
         }
-        repaired
+        regions
     }
+}
+
+/// Least-squares AR interpolation (Janssen, Veldhuis & Vries, 1986): `buf[start..end]` replaced by
+/// the samples that make the model's prediction error energy over `start..end + p` (every error
+/// that involves one of them) the least. `false` (and `buf` left as it is) when the system is
+/// singular or the region does not have `p` known samples on each side.
+fn lsar(buf: &mut [f32], a: &[f64; MAX_ORDER + 1], p: usize, start: usize, end: usize) -> bool {
+    let l = end.saturating_sub(start);
+    if l == 0 || start < p || end + p > buf.len() || p > MAX_ORDER {
+        return false;
+    }
+    // e[n] = sum_k b_k x[n - k], b_0 = 1, b_k = -a_k
+    let mut b = [0.0f64; MAX_ORDER + 1];
+    b[0] = 1.0;
+    for kk in 1..=p {
+        b[kk] = -a[kk];
+    }
+    let mut m = vec![0.0f64; l * l];
+    let mut rhs = vec![0.0f64; l];
+    let mut unknown: Vec<(usize, f64)> = Vec::with_capacity(p + 1);
+    for n in start..end + p {
+        unknown.clear();
+        let mut known = 0.0f64;
+        for (kk, &bk) in b.iter().enumerate().take(p + 1) {
+            let i = n - kk;
+            if (start..end).contains(&i) {
+                unknown.push((i - start, bk));
+            } else {
+                known += bk * buf[i] as f64;
+            }
+        }
+        for &(j1, c1) in &unknown {
+            rhs[j1] -= c1 * known;
+            for &(j2, c2) in &unknown {
+                m[j1 * l + j2] += c1 * c2;
+            }
+        }
+    }
+    let Some(x) = solve(&mut m, &mut rhs, l) else { return false };
+    if x.iter().any(|v| !v.is_finite()) {
+        return false;
+    }
+    for (j, v) in x.into_iter().enumerate() {
+        buf[start + j] = v as f32;
+    }
+    true
+}
+
+/// `m` (n x n, row-major) times x = `rhs` by Gaussian elimination with partial pivoting.
+fn solve(m: &mut [f64], rhs: &mut [f64], n: usize) -> Option<Vec<f64>> {
+    for col in 0..n {
+        let pivot = (col..n).max_by(|&r1, &r2| m[r1 * n + col].abs().total_cmp(&m[r2 * n + col].abs()))?;
+        let pv = m[pivot * n + col].abs();
+        if pv.is_nan() || pv <= 1e-18 {
+            return None;
+        }
+        if pivot != col {
+            for j in 0..n {
+                m.swap(pivot * n + j, col * n + j);
+            }
+            rhs.swap(pivot, col);
+        }
+        for r in col + 1..n {
+            let f = m[r * n + col] / m[col * n + col];
+            if f != 0.0 {
+                for j in col..n {
+                    m[r * n + j] -= f * m[col * n + j];
+                }
+                rhs[r] -= f * rhs[col];
+            }
+        }
+    }
+    let mut x = vec![0.0f64; n];
+    for r in (0..n).rev() {
+        let mut acc = rhs[r];
+        for j in r + 1..n {
+            acc -= m[r * n + j] * x[j];
+        }
+        x[r] = acc / m[r * n + r];
+    }
+    Some(x)
 }
 
 impl AudioEffect for ClickRemover {
