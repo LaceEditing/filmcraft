@@ -741,12 +741,16 @@ impl FxOp {
                     dec(c.map(|v| (v - 0.5) * co + 0.5 + br))
                 });
             }
+            // Premiere Pro 2027's: the Rec. 601 luma of the encoded colour mapped between the
+            // two colours, mixed in by Amount, all on code values (its renders of 144 colours at
+            // seven settings, within half a level; Rec. 709 luminance in linear light, used
+            // before, was up to 63 levels off)
             FxOp::Tint { black: bl, white: wh, amount } => {
                 let amt = *amount;
                 img.map_rgb(|c, _, _| {
-                    let l = linear_to_srgb(luma709(c[0], c[1], c[2]).max(0.0));
-                    let t = [bl[0] + (wh[0] - bl[0]) * l, bl[1] + (wh[1] - bl[1]) * l, bl[2] + (wh[2] - bl[2]) * l];
                     let e = enc(c);
+                    let l = TINT_LUMA[0] * e[0] + TINT_LUMA[1] * e[1] + TINT_LUMA[2] * e[2];
+                    let t = [bl[0] + (wh[0] - bl[0]) * l, bl[1] + (wh[1] - bl[1]) * l, bl[2] + (wh[2] - bl[2]) * l];
                     dec([e[0] + (t[0] - e[0]) * amt, e[1] + (t[1] - e[1]) * amt, e[2] + (t[2] - e[2]) * amt])
                 });
             }
@@ -1218,11 +1222,57 @@ fn resample_cpu(src: &Image, inv: &Affine, rect: [u32; 4]) -> Image {
     out
 }
 
+/// The luma Tint maps by: Rec. 601 weights on code values, as Premiere Pro's Tint.
+pub const TINT_LUMA: [f32; 3] = [0.299, 0.587, 0.114];
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use filmcraft_project::{ParamValue, find_effect};
     use filmcraft_time::Tick;
+
+    /// Tint maps the Rec. 601 luma of the code values, as Premiere Pro 2027 does: its default
+    /// Tint turns orange (230, 120, 40) into grey 143.8 and Amount mixes on code values. Before,
+    /// FilmCraft took Rec. 709 luminance in linear light (grey 149.7).
+    #[test]
+    fn tint_maps_the_code_values_rec601_luma() {
+        let cx = FxCtx {
+            t: Tick::ZERO,
+            px_scale: 1.0,
+            mask_scale: 1.0,
+            seconds: 0.0,
+            timecode: "",
+            clip_name: "",
+            project: None,
+            env: None,
+            frame_rate: 24.0,
+            working: filmcraft_color::WorkingSpace::Rec709,
+        };
+        let orange = [230.0f32, 120.0, 40.0].map(|v| filmcraft_color::srgb_to_linear(v / 255.0));
+        let tinted = |amount: f64, black: [f32; 4], white: [f32; 4]| {
+            let mut e = find_effect("tint").unwrap().instance();
+            e.params.get_mut("amount").unwrap().value = ParamValue::Float(amount);
+            e.params.get_mut("black").unwrap().value = ParamValue::Color(black);
+            e.params.get_mut("white").unwrap().value = ParamValue::Color(white);
+            let mut img = Image { w: 1, h: 1, px: vec![orange[0], orange[1], orange[2], 1.0] };
+            FxOp::eval(&e, &cx, 1, 1).unwrap().apply(&mut img);
+            [img.px[0], img.px[1], img.px[2]].map(|v| filmcraft_color::linear_to_srgb(v) * 255.0)
+        };
+        let grey = tinted(100.0, [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]);
+        for v in grey {
+            assert!((v - 143.77).abs() < 0.05, "{grey:?}");
+        }
+        // half way: half of each code value's way to the grey
+        let half = tinted(50.0, [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]);
+        for (h, o) in half.iter().zip([230.0, 120.0, 40.0]) {
+            assert!((h - (o + 143.77) / 2.0).abs() < 0.05, "{half:?}");
+        }
+        // mapped between two colours (encoded): luma 0.5638 of the way from black to white
+        let mapped = tinted(100.0, [40.0 / 255.0, 0.0, 80.0 / 255.0, 1.0], [1.0, 200.0 / 255.0, 120.0 / 255.0, 1.0]);
+        for (m, (b, w)) in mapped.iter().zip([(40.0, 255.0), (0.0, 200.0), (80.0, 120.0)]) {
+            assert!((m - (b + (w - b) * 0.563_8)).abs() < 0.05, "{mapped:?}");
+        }
+    }
 
     #[test]
     fn extract_zero_softness_has_no_fractional_edge() {

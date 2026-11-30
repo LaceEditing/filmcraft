@@ -410,10 +410,11 @@ fn color_op(op: u32, c: vec3<f32>) -> vec3<f32> {
             return dec((hsl_to_rgb(hsl.x, hsl.y, hsl.z) - 0.5) * co + 0.5 + br);
         }
         case OP_TINT: {
+            // Premiere's: Rec. 601 luma of the code values (filmcraft_render::gpufx::TINT_LUMA)
             let bl = u.p0.xyz; let wh = u.p1.xyz; let amt = u.p0.w;
-            let l = linear_to_srgb1(max(luma709(c), 0.0));
-            let t = bl + (wh - bl) * l;
             let e = enc(c);
+            let l = dot(e, vec3(0.299, 0.587, 0.114));
+            let t = bl + (wh - bl) * l;
             return dec(e + (t - e) * amt);
         }
         case OP_BLACK_WHITE: {
