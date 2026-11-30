@@ -253,6 +253,41 @@ fn dynamics_rack_sections() {
     assert!(ys.iter().all(|v| v.abs() <= db_to_gain(-6.0) + 1e-6));
 }
 
+/// Dynamics' Auto Gate as Premiere Pro 2027 runs it (Lace's setting: -31.2 dB, attack 1, release
+/// 86.74, hold 27.89; a tone stepping from -50 to -20 dBFS and back): it opens 10 ms before the
+/// sound, fades from 10 ms before its hold ends at a steady -0.2 dB/ms, and is silent below
+/// -40 dB. Before, it opened after the sound with an 8 ms ramp, held the full hold and fell
+/// three times as fast.
+#[test]
+fn dynamics_gate_follows_premieres() {
+    let n = SR as usize * 2;
+    let level = |i: usize| if (i / (SR as usize / 2)) % 2 == 1 { db_to_gain(-20.0) } else { db_to_gain(-50.0) };
+    let x: Vec<f32> = (0..n).map(|i| level(i) * (std::f32::consts::TAU * 1000.0 * i as f32 / SR).sin()).collect();
+    let mut g = fx(
+        "dynamics_rack",
+        &[("comp_on", 0.0), ("gate_on", 1.0), ("gate_threshold", -31.21), ("gate_attack", 1.0), ("gate_release", 86.74), ("gate_hold", 27.89)],
+    );
+    let lat = g.latency();
+    assert_eq!(lat, 480, "10 ms of look-ahead");
+    let (y, _) = run(g.as_mut(), &x, &x);
+    // the gain at a time (ms from the start) in the output's own timeline
+    let gain = |ms: f32| {
+        let i = (ms / 1000.0 * SR) as usize;
+        let o = (i..i + 48).map(|k| y[k + lat].abs()).fold(0.0f32, f32::max);
+        let s = (i..i + 48).map(|k| x[k].abs()).fold(0.0f32, f32::max);
+        if o > 0.0 { gain_db(o / s) } else { -200.0 }
+    };
+    assert_eq!(gain(400.0), -200.0, "closed below the threshold: silent");
+    assert!(gain(1490.0 + 0.5) > -3.0, "open 10 ms before the sound: {}", gain(1490.5));
+    assert!(gain(1450.0) <= -199.0, "but not long before");
+    // (ms after the level drops at 1.0 s, Premiere's gain)
+    for (t, want) in [(15.0, -0.05), (40.0, -4.6), (100.0, -16.8), (150.0, -28.3)] {
+        let got = gain(1000.0 + t);
+        assert!((got - want).abs() < 1.0, "{t} ms after the drop: {got:.2} dB, Premiere {want}");
+    }
+    assert_eq!(gain(1000.0 + 260.0), -200.0, "silent once 40 dB down");
+}
+
 /// The Dynamics meters (the editor's gate lights and gain-reduction bars): each enabled stage
 /// reports its deepest reduction since the last read; stages that are off report none.
 #[test]

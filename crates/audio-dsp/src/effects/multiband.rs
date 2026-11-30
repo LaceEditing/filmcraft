@@ -7,8 +7,23 @@ use super::util::{coef, lin_db};
 use crate::biquad::{Biquad, Coeffs, FilterType};
 use crate::{AudioEffect, ParamSpec, ParamValues, Smoothed, Unit, block_len, db_to_gain, param_plumbing};
 
-/// Attenuation of a closed gate (dB).
+/// Attenuation of a closed gate (dB), for the transfer curve (a closed gate is silent).
 const GATE_RANGE: f32 = 80.0;
+/// Premiere Pro 2027's Auto Gate, measured on its renders of a tone stepping between -50 and
+/// -20 dBFS (thresholds -31.2 / -27.7, attack 1 and 10, release 50 / 86.74 / 500, hold 1 to
+/// 100 ms): it looks [`GATE_LOOKAHEAD_MS`] ahead (it opens before a sound, and its hold counts
+/// from the drop it sees coming), its gain (linear) rises with a time constant of Attack /
+/// [`GATE_ATTACK_DIVISOR`] and falls with Release / [`GATE_RELEASE_DIVISOR`] after the hold (its
+/// fade steepens a little as it goes, 0.20 to 0.24 dB/ms at release 86.74: this is the best
+/// single time constant), and below [`GATE_CUT`] it is silent. Its detector is the linked peak
+/// against the threshold.
+const GATE_LOOKAHEAD_MS: f32 = 10.0;
+/// See [`GATE_LOOKAHEAD_MS`].
+const GATE_ATTACK_DIVISOR: f32 = 2.0;
+/// See [`GATE_LOOKAHEAD_MS`].
+const GATE_RELEASE_DIVISOR: f32 = 2.1;
+/// See [`GATE_LOOKAHEAD_MS`] (-40.4 dB).
+const GATE_CUT: f32 = 0.0095;
 /// Most expander attenuation (dB).
 const EXP_RANGE: f32 = 60.0;
 
@@ -40,12 +55,18 @@ pub fn soft_clip(x: f32, t: f32) -> f32 {
 // --------------------------------------------------------------------------------- dynamics
 
 /// Premiere-style Dynamics: Auto Gate, Compressor, Expander and Limiter sections in series
-/// (stereo-linked peak detection), plus output gain.
+/// (stereo-linked peak detection), plus output gain. The whole effect is delayed by the gate's
+/// look-ahead ([`AudioEffect::latency`]): the gate reads the input as it arrives, the other
+/// sections the delayed signal they act on.
 pub struct DynamicsRack {
     pv: ParamValues,
     sr: f32,
-    gate_env: f32,
+    /// The gate's gain (linear, 0 closed … 1 open).
+    gate_gain: f32,
     gate_hold: u32,
+    /// The look-ahead delay line per channel and its write position.
+    delay: Vec<Vec<f32>>,
+    delay_pos: usize,
     exp_env: f32,
     comp_env: f32,
     lim_env: f32,
@@ -83,11 +104,14 @@ impl DynamicsRack {
     ];
 
     pub fn new(sample_rate: f32, _channels: usize) -> Self {
+        let lookahead = ((GATE_LOOKAHEAD_MS * 0.001 * sample_rate).round() as usize).max(1);
         let mut s = DynamicsRack {
             pv: ParamValues::new(Self::PARAMS),
             sr: sample_rate,
-            gate_env: 0.0,
+            gate_gain: 0.0,
             gate_hold: 0,
+            delay: vec![vec![0.0; lookahead]; _channels.max(2)],
+            delay_pos: 0,
             exp_env: 0.0,
             comp_env: 0.0,
             lim_env: 0.0,
@@ -104,8 +128,8 @@ impl DynamicsRack {
         let p = &self.pv;
         let sr = self.sr;
         self.c = [
-            coef(p.v("gate_attack"), sr),
-            coef(p.v("gate_release"), sr),
+            coef(p.v("gate_attack") / GATE_ATTACK_DIVISOR, sr),
+            coef(p.v("gate_release") / GATE_RELEASE_DIVISOR, sr),
             coef(1.0, sr),
             coef(80.0, sr),
             coef(p.v("comp_attack"), sr),
@@ -159,9 +183,14 @@ impl AudioEffect for DynamicsRack {
     fn transfer_db(&self, band: usize, input_db: f32) -> Option<f32> {
         (band == 0).then(|| input_db + self.static_gain(input_db) + self.pv.v("output") + self.makeup_db())
     }
+    fn latency(&self) -> usize {
+        self.delay.first().map_or(0, Vec::len)
+    }
     fn reset(&mut self) {
-        self.gate_env = 0.0;
+        self.gate_gain = 0.0;
         self.gate_hold = 0;
+        self.delay.iter_mut().for_each(|d| d.fill(0.0));
+        self.delay_pos = 0;
         self.exp_env = 0.0;
         self.comp_env = 0.0;
         self.lim_env = 0.0;
@@ -183,22 +212,42 @@ impl AudioEffect for DynamicsRack {
         let clip = p.on("soft_clip");
         let ceiling = db_to_gain(lt);
         let c = self.c;
+        if self.delay.len() < channels.len() {
+            let len = self.latency().max(1);
+            self.delay.resize(channels.len(), vec![0.0; len]);
+        }
+        let len = self.latency();
         for i in 0..n {
+            // the gate sees the input as it arrives; what goes on is the look-ahead's delayed copy
+            let ahead = channels.iter().fold(0.0f32, |a, ch| a.max(ch[i].abs()));
+            for (ch, d) in channels.iter_mut().zip(self.delay.iter_mut()) {
+                if let Some(slot) = d.get_mut(self.delay_pos) {
+                    std::mem::swap(slot, &mut ch[i]);
+                }
+            }
+            self.delay_pos = if self.delay_pos + 1 >= len { 0 } else { self.delay_pos + 1 };
             let peak = channels.iter().fold(0.0f32, |a, ch| a.max(ch[i].abs()));
             let mut l = lin_db(peak);
             let mut g = 0.0f32;
             if gate_on {
-                let target = if l < gt { -GATE_RANGE } else { 0.0 };
-                if target >= 0.0 {
+                if lin_db(ahead) >= gt {
                     self.gate_hold = self.hold;
-                    smooth(&mut self.gate_env, 0.0, c[1], c[0]);
-                } else if self.gate_hold > 0 {
-                    self.gate_hold -= 1;
-                } else {
-                    smooth(&mut self.gate_env, target, c[1], c[1]);
                 }
-                g += self.gate_env;
-                l += self.gate_env;
+                if self.gate_hold > 0 || lin_db(ahead) >= gt {
+                    self.gate_hold = self.gate_hold.saturating_sub(1);
+                    self.gate_gain = 1.0 - (1.0 - self.gate_gain) * c[0];
+                } else {
+                    self.gate_gain *= c[1];
+                    if self.gate_gain < GATE_CUT {
+                        self.gate_gain = 0.0;
+                    }
+                }
+                if !self.gate_gain.is_finite() {
+                    self.gate_gain = 0.0;
+                }
+                let gate_db = lin_db(self.gate_gain).max(-GATE_RANGE * 2.0);
+                g += gate_db;
+                l += gate_db;
             }
             if exp_on {
                 let target = expander_curve(l, et, er, EXP_RANGE) - l;
@@ -223,7 +272,7 @@ impl AudioEffect for DynamicsRack {
             }
             // the stages' reduction for the meters (an off stage reduces nothing)
             let stages = [
-                if gate_on { self.gate_env } else { 0.0 },
+                if gate_on { lin_db(self.gate_gain).max(-GATE_RANGE) } else { 0.0 },
                 if comp_on { self.comp_env } else { 0.0 },
                 if exp_on { self.exp_env } else { 0.0 },
                 if lim_on { self.lim_env } else { 0.0 },
@@ -231,7 +280,7 @@ impl AudioEffect for DynamicsRack {
             for (m, v) in self.gr_peak.iter_mut().zip(stages) {
                 *m = m.min(v);
             }
-            let gain = db_to_gain(g);
+            let gain = if gate_on && self.gate_gain <= 0.0 { 0.0 } else { db_to_gain(g) };
             let o = self.out.tick();
             for ch in channels.iter_mut() {
                 let mut y = ch[i] * gain;

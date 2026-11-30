@@ -1808,6 +1808,27 @@ fn an_audio_effects_state_takes_the_values_written() {
     assert_eq!(param_list(Some("<prop.map><key>ParamList</key><array><float>1"), &[0.5], &[true]), None);
 }
 
+/// The Dynamics effect's AutoGate timings are read and written on the scales Premiere Pro 2027
+/// saves them on: its state keeps them in milliseconds beside the 0…1 parameters (Lace's presets
+/// and Premiere's defaults). Before, attack, release and hold were not carried at all.
+#[test]
+fn dynamics_autogate_timings_are_on_premieres_scales() {
+    let conv = |name: &str| prproj_fx::AUDIO_PARAMS.iter().find(|(e, n, ..)| *e == "dynamics_rack" && *n == name).map(|(_, _, id, c)| (*id, *c)).expect(name);
+    for (name, id, normalised, ms) in [
+        ("AutoGate Attack", "gate_attack", 0.090909093618, 1.0),
+        ("AutoGate Attack", "gate_attack", 0.111111111939, 1.2),
+        ("AutoGate Release", "gate_release", 0.081644438207, 86.74),
+        ("AutoGate Release", "gate_release", 0.111111111939, 100.0),
+        ("AutoGate Hold", "gate_hold", 0.27814489603, 27.887),
+        ("AutoGate Hold", "gate_hold", 0.009009008296, 1.0),
+    ] {
+        let (param, c) = conv(name);
+        assert_eq!(param, id);
+        let got = prproj_fx::state_units(c, normalised).unwrap();
+        assert!((got - ms).abs() < 0.01 * ms.max(1.0), "{name} {normalised}: {got}, Premiere {ms}");
+    }
+}
+
 /// The binary states Premiere Pro 2027 saves for some audio effects take the values written, in
 /// the effect's own units or the parameters' 0…1, whichever the state holds.
 #[test]

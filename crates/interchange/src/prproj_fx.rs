@@ -210,6 +210,12 @@ pub(crate) const AUDIO_PARAMS: &[(&str, &str, &str, Conv)] = &[
     ("deesser", "Threshold", "threshold", Conv::Lin(-80.0, 0.0)),
     ("dynamics_rack", "AutoGate Enabled", "gate_on", Conv::Flag(1)),
     ("dynamics_rack", "AutoGate Threshold", "gate_threshold", Conv::Lin(-60.0, 0.0)),
+    // (Premiere 2027's scales, from the milliseconds its state keeps beside them: 0.0909 is an
+    // attack of 1.0, 0.1111 of 1.2; 0.0816 a release of 86.74, 0.1111 of 100; 0.27814 a hold
+    // of 27.887, 0.009 of 1.0)
+    ("dynamics_rack", "AutoGate Attack", "gate_attack", Conv::Lin(0.1, 10.0)),
+    ("dynamics_rack", "AutoGate Release", "gate_release", Conv::Lin(50.0, 500.0)),
+    ("dynamics_rack", "AutoGate Hold", "gate_hold", Conv::Lin(0.1, 100.0)),
     ("dynamics_rack", "Compressor Enabled", "comp_on", Conv::Flag(1)),
     ("dynamics_rack", "Compressor Threshold", "comp_threshold", Conv::Lin(-60.0, 0.0)),
     ("dynamics_rack", "Compressor Ratio", "comp_ratio", Conv::Lin(1.0, 8.0)),
@@ -1056,7 +1062,7 @@ pub(crate) fn is_binary_state(state: &[u8]) -> bool {
 }
 
 /// A 0…1 setting in the effect's own units, for the conversions an audio effect's state uses.
-fn state_units(conv: Conv, n: f64) -> Option<f64> {
+pub(crate) fn state_units(conv: Conv, n: f64) -> Option<f64> {
     match conv {
         Conv::Lin(lo, hi) => Some(lo + (hi - lo) * n),
         Conv::Sq(lo, hi) => Some(lo + (hi - lo) * n * n),
