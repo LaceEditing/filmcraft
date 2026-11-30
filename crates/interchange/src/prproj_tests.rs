@@ -557,7 +557,7 @@ fn mask_xml(id: u32, path_hash: &str, path_keys: Option<&str>, pos: &str, anchor
 pub(crate) fn doc_with_masks() -> String {
     use filmcraft_project::MaskPath;
     const ELLIPSE: &str = "AgAAAAEAAABWeQAAAAIAAAAEAAAAAQAAAELE7T5glO4+VsyYPmCU7j4XXiE/YJTuPgEAAADNzkM/gNkZP83OQz9EwwY/zc5DP73vLD8BAAAAQsTtPtFoPD8XXiE/0Wg8P1bMmD7RaDw/AQAAANjVJz6A2Rk/2NUnPr3vLD/Y1Sc+RMMGPwE=";
-    let rect = |x0: f64, x1: f64| base64_encode(&crate::prproj_mask::encode(&MaskPath::rect(x0, 0.1, x1, 0.3), 7));
+    let rect = |x0: f64, x1: f64| base64_encode(&crate::prproj_mask::encode(&MaskPath::rect(x0, 0.1, x1, 0.3)));
     let keys = format!("{},{};{},{};", 10 * S, rect(0.1, 0.2), 12 * S, rect(0.5, 0.6));
     let extra = [
         mask_xml(500, "ellipse-1", None, "0.5:0.6", "0.46439:0.600975", 44.0, -56.0, false, 1),

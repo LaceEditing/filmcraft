@@ -250,17 +250,25 @@ committed).
   are reported when changed in FilmCraft; position, scale, rotation and opacity are written).
 - Effect masks (Premiere 25–26): each mask is an `AE.ADBE AEMask2` component in its effect's
   `SubComponents` (on Opacity, Gaussian Blur, Tint, Invert, …), parameters found by `ParameterID`:
-  7 Path (binary: `u32` 2, `u32` 1, `u32` id, `u8` 0, `u32` 2, `u32` n, then n × (`u32` 1 smooth /
-  0 corner, `f32` x, y, in-handle x, y, out-handle x, y, normalised to the source frame), `u8` 1;
-  an empty mask is `2, 0`; keyframes `time,base64;…`), 9 Position / 10 Anchor Point (normalised),
+  7 Path (binary: `u32` 2, `u32` 1, `u8` 0x56, `u32` the bytes after it (28 n + 9), `u32` 2, `u32`
+  n, then n × (`u32` 1 smooth / 0 corner, `f32` x, y, in-handle x, y, out-handle x, y, normalised
+  to the source frame), `u8` 1; an empty mask is `2, 0`; keyframes `time,base64;…`; Premiere 2027
+  drops a path whose byte count is wrong), 9 Position / 10 Anchor Point (normalised),
   26 / 27 Scale Height / Width (%), 12 Rotation, 14 Feather and 16 Expansion (source pixels), 15
   Opacity (%), 17 Inverted, 21 Blend Mode (only 0 seen), 22 Type (0 / 3 free-form, 1 ellipse, 2
   rectangle, 4 Object Mask). A vertex is drawn at `Position + Rotation · Scale · (v − Anchor)`;
   the import applies that transform to the path at every keyframe time. Object Masks (Premiere's
   automatic subject masks) have no path and are reported. Read from 6 625 masks in 67 projects;
   a masked legacy Gaussian Blur checked against a Premiere export (only the masked text blurred).
-  Writing back writes Feather, Opacity, Expansion and Inverted; a changed shape or an added /
-  removed mask is reported. `prproj_mask.rs`.
+  A clip's own masks (Premiere 2027's "Unassigned Masks") are `AE.ADBE AEMask2` components too,
+  in the clip's `SelectionComponents` chain, with `ID` and `Intrinsic` in their `Component`; an
+  effect's never have them. Writing back writes Feather, Opacity, Expansion and Inverted, a
+  changed shape (as its path, the mask's transform reset), and masks added or removed in
+  FilmCraft: an added mask is a copy of an effect-held, non-Object mask of the project (else of
+  one from another Premiere project, borrowed like an effect layout) with FilmCraft's settings and
+  a tracker UUID of its own; a copy of a clip's own mask stays unassigned in Premiere 2027 (the
+  clip vanishes under Opacity). Checked against Premiere 2027 renders of 17 masked clips.
+  `prproj_mask.rs`.
 - Gaussian Blur (Legacy): Premiere's Blurriness is about 0.285 × Blurriness pixels of Gaussian σ
   in linear light (Blurriness 30 = σ 8.54 px, fitted to a Premiere export; a gamma-space blur fits
   60 times worse), which FilmCraft's Gaussian Blur now uses. Confirmed by a calibration render
@@ -370,7 +378,8 @@ A FilmCraft project that did not come from Premiere becomes a new `.prproj` (`pr
   templates and borrowed layouts, which nothing refers to, are dropped last.
 - Left out, and listed in the report: effects and transitions with no layout to borrow, graphics /
   titles, adjustment layers, generated media (clips of them), captions, submixes, track effects,
-  mute and solo, pan / mute / send automation, time remapping, channel volume, masks.
+  mute and solo, pan / mute / send automation, time remapping, channel volume. (Masks are
+  written, modelled on a mask from one of the user's Premiere projects.)
 - Media paths: FilmCraft's local paths are written as the Premiere machine sees them, with the
   drive mapping the engine learns from the Premiere projects it has opened (a media path
   `L:\Editing\a.mp4` in one of them that exists here as `/mnt/LocalDisk/Editing/a.mp4` maps

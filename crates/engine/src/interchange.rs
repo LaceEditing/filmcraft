@@ -620,7 +620,10 @@ pub fn create_prproj(s: &mut Session, path: &str, adopt: bool) -> Result<Value> 
 fn needs_layouts(p: &filmcraft_project::Project) -> bool {
     p.sequences().filter_map(|i| i.as_sequence()).flat_map(|q| q.all_tracks()).any(|t| {
         !t.transitions.is_empty()
-            || t.items.iter().any(|c| c.effects.iter().any(|e| filmcraft_project::effect::find_effect(&e.effect).is_some_and(|d| !d.intrinsic)))
+            || t.items.iter().any(|c| {
+                // (a mask is written as a copy of one from another project, as effects are)
+                c.effects.iter().any(|e| !e.masks.is_empty() || filmcraft_project::effect::find_effect(&e.effect).is_some_and(|d| !d.intrinsic))
+            })
     })
 }
 

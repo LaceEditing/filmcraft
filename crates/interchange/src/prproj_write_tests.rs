@@ -441,8 +441,8 @@ fn titles_round_trip_and_text_edits_are_written() {
 }
 
 /// Masks survive a round trip: untouched they stay byte-identical; Feather / Opacity / Expansion /
-/// Inverted edits are written; a changed shape or an added mask is reported, not lost silently;
-/// a Gaussian Blur added in FilmCraft does not inherit its model's mask.
+/// Inverted edits are written, and so are a changed shape, a mask added and a mask removed in
+/// FilmCraft; a Gaussian Blur added in FilmCraft does not inherit its model's mask.
 #[test]
 fn masks_round_trip_and_their_settings_are_written() {
     let plain = doc_with_masks();
@@ -470,19 +470,53 @@ fn masks_round_trip_and_their_settings_are_written() {
     let added = seq.video_tracks[0].items[0].effect("gaussian_blur").expect("blur added");
     assert!(added.masks.is_empty(), "the model's mask was copied");
 
-    // a moved shape and an extra mask are reported
+    // a moved shape, an extra mask (a copy of the keyed one, with its keys) and a mask added to
+    // the blur added in FilmCraft are written; they come back as drawn
     let mut q = imp.project.clone();
-    {
+    let (moved, extra) = {
         let seq = q.sequence_mut(sid).unwrap();
         let blur = seq.video_tracks[0].items[1].effect_mut("gaussian_blur").unwrap();
         let moved = blur.masks[0].path_at(Tick(0)).transformed(&filmcraft_geom::Affine::translate(10.0, 0.0));
-        blur.masks[0].path = Param::new(ParamValue::Path(moved));
+        blur.masks[0].path = Param::new(ParamValue::Path(moved.clone()));
         let tint = seq.video_tracks[0].items[0].effect_mut("tint").unwrap();
-        let extra = tint.masks[0].clone();
-        tint.masks.push(extra);
+        let mut extra = tint.masks[0].clone();
+        extra.feather = Param::new(ParamValue::Float(7.0));
+        extra.inverted = false;
+        tint.masks.push(extra.clone());
+        let mut fresh = filmcraft_project::find_effect("gaussian_blur").unwrap().instance();
+        fresh.masks.push(filmcraft_project::Mask::new("Mask", filmcraft_project::MaskPath::rect(100.0, 100.0, 400.0, 300.0)));
+        seq.video_tracks[0].items[0].effects.push(fresh);
+        (moved, extra)
+    };
+    let (out, report) = export(&q, plain.as_bytes(), &[], None).unwrap();
+    assert!(!report.mentions("not written"), "{report}");
+    let back = read(&out);
+    let seq = back.sequences().next().and_then(|i| i.as_sequence()).unwrap();
+    let near = |a: &filmcraft_project::MaskPath, b: &filmcraft_project::MaskPath| {
+        a.len() == b.len() && a.vertices.iter().zip(&b.vertices).all(|(x, y)| (x.p - y.p).length() < 1e-2 && (x.t_in - y.t_in).length() < 1e-2)
+    };
+    let blur = &seq.video_tracks[0].items[1].effect("gaussian_blur").unwrap().masks[0];
+    assert!(near(&blur.path_at(Tick(0)), &moved), "the moved shape: {:?}", blur.path_at(Tick(0)));
+    assert_eq!(blur.feather.f64_at(Tick(0)), 44.0, "its other settings stay");
+    let tint = seq.video_tracks[0].items[0].effect("tint").unwrap();
+    assert_eq!(tint.masks.len(), 2, "{report}");
+    let (a, b) = (&tint.masks[0], &tint.masks[1]);
+    assert_eq!((b.feather.f64_at(Tick(0)), b.inverted, b.path.keyframes.len()), (7.0, false, 2));
+    for t in [Tick(10 * S), Tick(11 * S), Tick(12 * S)] {
+        assert!(near(&a.path_at(t), &extra.path_at(t)) && near(&b.path_at(t), &extra.path_at(t)), "{t:?}");
     }
-    let (_, report) = export(&q, plain.as_bytes(), &[], None).unwrap();
-    assert!(report.mentions("mask shape changed") && report.mentions("masks added to or removed from"), "{report}");
+    let fresh = seq.video_tracks[0].items[0].effects.iter().rfind(|e| e.effect == "gaussian_blur").unwrap();
+    assert_eq!(fresh.masks.len(), 1, "{report}");
+    assert!(near(&fresh.masks[0].path_at(Tick(0)), &filmcraft_project::MaskPath::rect(100.0, 100.0, 400.0, 300.0)), "{:?}", fresh.masks[0].path_at(Tick(0)));
+
+    // a mask removed in FilmCraft leaves Premiere's list; the Object Mask on Opacity stays
+    let mut r = imp.project.clone();
+    r.sequence_mut(sid).unwrap().video_tracks[0].items[0].effect_mut("tint").unwrap().masks.clear();
+    let (out, report) = export(&r, plain.as_bytes(), &[], None).unwrap();
+    let back = read(&out);
+    let seq = back.sequences().next().and_then(|i| i.as_sequence()).unwrap();
+    assert!(seq.video_tracks[0].items[0].effect("tint").unwrap().masks.is_empty(), "{report}");
+    assert!(String::from_utf8(out).unwrap().contains(r#"ObjectRef="520""#), "the Object Mask is still listed");
 }
 
 /// The test project as Premiere saves clips it never had a Motion, Opacity or Volume change on:

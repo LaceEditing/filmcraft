@@ -602,3 +602,88 @@ fn time_interpolation_is_written_and_read() {
     assert_eq!(seq.video_tracks[1].items[0].time_interpolation, TimeInterpolation::OpticalFlow);
     assert!(seq.video_tracks[0].items.iter().skip(1).all(|c| c.time_interpolation == TimeInterpolation::FrameSampling));
 }
+
+/// Masks drawn in FilmCraft are written into a new project: each a copy of a mask from one of
+/// the user's other Premiere projects (the layout is Premiere's), with FilmCraft's shape and
+/// settings. Before, every mask was left out ("masks on 1 clip(s) not written").
+#[test]
+fn masks_are_written_into_a_new_project() {
+    use filmcraft_project::{Mask, MaskPath};
+    let (mut p, main, _) = project();
+    let ellipse = MaskPath::ellipse(filmcraft_geom::Vec2::new(640.0, 360.0), filmcraft_geom::Vec2::new(300.0, 200.0));
+    let rect = MaskPath::rect(100.0, 50.0, 500.0, 250.0);
+    {
+        let q = p.sequence_mut(main).unwrap();
+        let opacity = q.video_tracks[0].items[0].effect_mut("opacity").unwrap();
+        let mut a = Mask::new("Mask (1)", ellipse.clone());
+        a.feather = Param::new(ParamValue::Float(30.0));
+        a.expansion = Param::new(ParamValue::Float(-12.0));
+        let mut b = Mask::new("Mask (2)", rect.clone());
+        b.inverted = true;
+        b.opacity = Param::new(ParamValue::Float(60.0));
+        opacity.masks = vec![a, b];
+    }
+    // no project to model a mask on: said, not lost silently
+    let (_, report) = create(&p, &opts()).unwrap();
+    assert!(report.mentions("masks added in FilmCraft were not written"), "{report}");
+
+    let model = crate::prproj::tests::doc_with_masks();
+    let o = CreateOptions { models: vec![crate::prproj::tests::gzip(model.as_bytes())], ..opts() };
+    let (bytes, report) = create(&p, &o).unwrap();
+    // (the model, a mask cut down to a few parameters, has no Opacity: said, not lost silently)
+    assert!(report.mentions("mask Opacity not written"), "{report}");
+    assert_eq!(report.to_string().matches("not written").count(), 1, "{report}");
+    let (back, _) = read(&bytes);
+    let seq = back.items.values().find(|i| i.name == "Main Edit").and_then(|i| i.as_sequence()).unwrap();
+    let first = seq.video_tracks[0].items.iter().find(|c| c.start.0 == 0).unwrap();
+    let masks = &first.effect("opacity").unwrap().masks;
+    assert_eq!(masks.len(), 2, "{report}");
+    let near = |a: &MaskPath, b: &MaskPath| a.len() == b.len() && a.vertices.iter().zip(&b.vertices).all(|(x, y)| (x.p - y.p).length() < 1e-2);
+    assert!(near(&masks[0].path_at(Tick(0)), &ellipse), "{:?}", masks[0].path_at(Tick(0)));
+    assert!(near(&masks[1].path_at(Tick(0)), &rect), "{:?}", masks[1].path_at(Tick(0)));
+    let f = |m: &Mask| (m.feather.f64_at(Tick(0)), m.expansion.f64_at(Tick(0)), m.opacity.f64_at(Tick(0)), m.inverted);
+    assert_eq!((f(&masks[0]), f(&masks[1])), ((30.0, -12.0, 100.0, false), (10.0, 0.0, 100.0, true)));
+    // free-form masks, numbered as Premiere numbers them, none of the model's keys
+    let (xml, _) = prproj_graph::decompress(&bytes).unwrap();
+    let text = String::from_utf8(xml).unwrap();
+    assert!(text.contains("<InstanceName>01</InstanceName>") && text.contains("<InstanceName>02</InstanceName>"));
+    assert_eq!(text.matches("<MatchName>AE.ADBE AEMask2</MatchName>").count(), 2, "only the two masks; the model is dropped");
+}
+
+/// Only a mask an effect holds is a model for masks drawn in FilmCraft. A clip's own masks
+/// (`ID` and `Intrinsic` in their `Component`; Premiere 2027's "Unassigned Masks") and Object
+/// Masks are not: copied under an effect, a clip's mask stayed unassigned in Premiere 2027 and
+/// the masked clip vanished.
+#[test]
+fn masks_are_modelled_only_on_masks_an_effect_holds() {
+    use filmcraft_project::{Mask, MaskPath};
+    let (mut p, main, _) = project();
+    p.sequence_mut(main).unwrap().video_tracks[0].items[0].effect_mut("opacity").unwrap().masks =
+        vec![Mask::new("Mask (1)", MaskPath::rect(100.0, 50.0, 500.0, 250.0))];
+    // the test project's masks made a clip's own: the Object Mask is left, and it is no model
+    let clip_level = crate::prproj::tests::doc_with_masks()
+        .replace("<DisplayName>Mask2</DisplayName><InstanceName>01</InstanceName>", "<ID>1</ID><DisplayName>Mask2</DisplayName><Intrinsic>true</Intrinsic>");
+    assert!(clip_level.contains("<Intrinsic>true</Intrinsic>"), "the fixture changed");
+    let o = CreateOptions { models: vec![crate::prproj::tests::gzip(clip_level.as_bytes())], ..opts() };
+    let (bytes, report) = create(&p, &o).unwrap();
+    assert!(report.mentions("masks added in FilmCraft were not written"), "{report}");
+    let (xml, _) = prproj_graph::decompress(&bytes).unwrap();
+    assert!(!String::from_utf8(xml).unwrap().contains("AE.ADBE AEMask2"));
+    // as Premiere saves them, the ellipse and rectangle are models
+    let o = CreateOptions { models: vec![crate::prproj::tests::gzip(crate::prproj::tests::doc_with_masks().as_bytes())], ..opts() };
+    let (bytes, report) = create(&p, &o).unwrap();
+    let (xml, _) = prproj_graph::decompress(&bytes).unwrap();
+    let text = String::from_utf8(xml).unwrap();
+    assert!(text.contains("AE.ADBE AEMask2"), "{report}");
+    // which of the test project's masks are models: the ellipse and rectangle, not the Object Mask
+    let doc = crate::prproj::tests::doc_with_masks();
+    let parsed = crate::xml::parse(&doc).unwrap();
+    let ix = prproj_graph::Index::new(parsed.root_element());
+    let verdicts: Vec<(&str, bool)> = parsed
+        .root_element()
+        .children()
+        .filter(|n| crate::xml::path_text(*n, &["MatchName"]) == Some(crate::prproj_mask::MASK_COMPONENT))
+        .map(|n| (n.attribute("ObjectID").unwrap_or(""), crate::prproj_mask::can_model(&ix, n)))
+        .collect();
+    assert_eq!(verdicts, vec![("500", true), ("520", false), ("540", true)]);
+}

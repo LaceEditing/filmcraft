@@ -19,9 +19,12 @@
 //! | 21 | Blend Mode | always 0 (= Add) in every project seen |
 //! | 22 | Type | 0 / 3 free-form (pen), 1 ellipse, 2 rectangle, 4 Object Mask (no path) |
 //!
-//! The path is a little-endian blob: `u32` 2, `u32` 1, `u32` an id, `u8` 0, `u32` 2, `u32` vertex
-//! count *n*, then *n* × (`u32` 1 smooth / 0 corner, `f32` x, y, in-handle x, y, out-handle x, y,
-//! all normalised to the source frame), then `u8` 1. An empty mask is the 8 bytes `2, 0`.
+//! The path is a little-endian blob: `u32` 2, `u32` 1, `u8` 0x56, `u32` the number of bytes after
+//! it (28 *n* + 9), `u32` 2, `u32` vertex count *n*, then *n* × (`u32` 1 smooth / 0 corner, `f32`
+//! x, y, in-handle x, y, out-handle x, y, all normalised to the source frame), then `u8` 1. An
+//! empty mask is the 8 bytes `2, 0`. (The byte count is 121 for every four-point mask and 345 for
+//! a twelve-point one in the projects seen; Premiere 2027 drops a path whose count is wrong and
+//! lists the mask as unassigned.)
 //!
 //! A vertex `v` (in source pixels) is drawn at `Position + Rotation · Scale · (v − Anchor)`. A
 //! tracked mask keys Position and Anchor together (the transform cancels) and the path on every
@@ -49,17 +52,21 @@ const MAX_VERTICES: usize = 10_000;
 const MAX_KEYS: usize = 100_000;
 
 pub(crate) const PATH: &str = "7";
-const POSITION: &str = "9";
-const ANCHOR: &str = "10";
-const ROTATION: &str = "12";
+pub(crate) const POSITION: &str = "9";
+pub(crate) const ANCHOR: &str = "10";
+pub(crate) const ROTATION: &str = "12";
 pub(crate) const FEATHER: &str = "14";
 pub(crate) const OPACITY: &str = "15";
 pub(crate) const EXPANSION: &str = "16";
 pub(crate) const INVERTED: &str = "17";
-const BLEND_MODE: &str = "21";
-const TYPE: &str = "22";
-const SCALE_HEIGHT: &str = "26";
-const SCALE_WIDTH: &str = "27";
+pub(crate) const BLEND_MODE: &str = "21";
+pub(crate) const TYPE: &str = "22";
+pub(crate) const SCALE_HEIGHT: &str = "26";
+pub(crate) const SCALE_WIDTH: &str = "27";
+/// The tracker parameter whose state names the mask's tracker by a UUID.
+pub(crate) const TRACKER_STATE: &str = "24";
+/// Type value of a free-form (pen) mask, the commonest in saved projects.
+pub(crate) const FREE_FORM: u32 = 0;
 /// Type value of an Object Mask.
 const OBJECT_MASK: &str = "4";
 
@@ -84,6 +91,20 @@ pub(crate) struct Read {
 /// The mask components of an effect component, in order.
 pub(crate) fn components<'a, 'i>(ix: &Index<'a, 'i>, effect: Node<'a, 'i>) -> Vec<Node<'a, 'i>> {
     ix.list(effect, &["SubComponents"], "SubComponent").into_iter().filter(|n| child_text(*n, "MatchName").map(str::trim) == Some(MASK_COMPONENT)).collect()
+}
+
+/// Whether a mask component can be copied for a mask drawn in FilmCraft: one an effect holds
+/// and that Premiere does not compute. A clip's own masks, which Premiere 2027 lists as
+/// "Unassigned Masks" and applies to nothing, carry `ID` and `Intrinsic` in their `Component`
+/// (in every project seen; an effect's never do): a copy of one under an effect stays
+/// unassigned there, and the clip disappears (Opacity) or the effect covers it all. An Object
+/// Mask's state is Premiere's segmentation.
+pub(crate) fn can_model<'a, 'i>(ix: &Index<'a, 'i>, mask: Node<'a, 'i>) -> bool {
+    let Some(body) = crate::xml::child(mask, "Component") else { return false };
+    if crate::xml::child(body, "ID").is_some() || crate::xml::child(body, "Intrinsic").is_some() {
+        return false;
+    }
+    param(ix, mask, TYPE).and_then(prproj_fx::start_value).map(|v| v.trim_end_matches('.')) != Some(OBJECT_MASK)
 }
 
 /// A mask component's parameter by `ParameterID`.
@@ -246,19 +267,21 @@ pub(crate) fn decode(b: &[u8]) -> Option<MaskPath> {
     Some(MaskPath { vertices, closed: true })
 }
 
-/// Encode a path normalised to the source frame (the inverse of [`decode`]; tests check the format).
-#[cfg(test)]
-pub(crate) fn encode(path: &MaskPath, id: u32) -> Vec<u8> {
+/// Encode a path normalised to the source frame (the inverse of [`decode`]).
+pub(crate) fn encode(path: &MaskPath) -> Vec<u8> {
     if path.is_empty() {
         return [2u32.to_le_bytes(), 0u32.to_le_bytes()].concat();
     }
     let mut b = Vec::with_capacity(22 + 28 * path.len());
-    for v in [2u32, 1, id] {
+    for v in [2u32, 1] {
         b.extend_from_slice(&v.to_le_bytes());
     }
-    b.push(0);
+    b.push(0x56);
+    // the bytes after the count: 2 and n (8), the vertices, the closing 1
+    let rest = path.len().saturating_mul(28).saturating_add(9);
+    b.extend_from_slice(&u32::try_from(rest).unwrap_or(u32::MAX).to_le_bytes());
     b.extend_from_slice(&2u32.to_le_bytes());
-    b.extend_from_slice(&(path.len() as u32).to_le_bytes());
+    b.extend_from_slice(&u32::try_from(path.len()).unwrap_or(u32::MAX).to_le_bytes());
     for v in &path.vertices {
         b.extend_from_slice(&u32::from(!v.is_corner()).to_le_bytes());
         let (i, o) = (v.p + v.t_in, v.p + v.t_out);
@@ -268,6 +291,26 @@ pub(crate) fn encode(path: &MaskPath, id: u32) -> Vec<u8> {
     }
     b.push(1);
     b
+}
+
+/// A FilmCraft mask path (source pixels) normalised to a `w` × `h` source frame; `None` for a
+/// frame without a size.
+pub(crate) fn normalised(path: &MaskPath, w: f64, h: f64) -> Option<MaskPath> {
+    (w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()).then(|| path.transformed(&Affine::scale(1.0 / w, 1.0 / h)))
+}
+
+/// The tracker state blob with its tracker UUID (36 ASCII characters) replaced by `uuid`, so a
+/// copied mask does not share its model's tracker. `None` when it holds no UUID.
+pub(crate) fn with_tracker_id(b: &[u8], uuid: &str) -> Option<Vec<u8>> {
+    let shape = |w: &[u8]| w.len() == 36 && w.iter().enumerate().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { *c == b'-' } else { c.is_ascii_hexdigit() });
+    let at = b.windows(36).position(shape)?;
+    let new = uuid.as_bytes();
+    if new.len() != 36 {
+        return None;
+    }
+    let mut out = b.to_vec();
+    out.get_mut(at..at + 36)?.copy_from_slice(new);
+    Some(out)
 }
 
 /// A mask's Transform group (all in source pixels / % / degrees, in clip time).
@@ -355,11 +398,28 @@ mod tests {
         assert!((k - filmcraft_project::mask::KAPPA).abs() < 1e-3, "{k}");
         assert!(p.vertices[0].t_in.x < 0.0 && p.vertices[1].t_in.y < 0.0);
         // and back
-        let again = decode(&encode(&p, 31062)).unwrap();
+        let again = decode(&encode(&p)).unwrap();
         for (a, b) in p.vertices.iter().zip(&again.vertices) {
             assert!((a.p - b.p).length() < 1e-6 && (a.t_in - b.t_in).length() < 1e-6 && (a.t_out - b.t_out).length() < 1e-6);
         }
-        assert_eq!(encode(&p, 31062), b, "re-encodes byte for byte");
+        assert_eq!(encode(&p), b, "re-encodes byte for byte");
+    }
+
+    /// The count after the header is of the bytes that follow it, so it grows with the vertices:
+    /// before, every path carried a four-point mask's (121), and Premiere 2027 dropped a triangle.
+    #[test]
+    fn the_byte_count_follows_the_vertices() {
+        let triangle =
+            MaskPath { vertices: [(0.5, 0.1), (0.8, 0.9), (0.2, 0.9)].into_iter().map(|(x, y)| MaskVertex::corner(Vec2::new(x, y))).collect(), closed: true };
+        for path in [triangle, MaskPath::rect(0.1, 0.1, 0.9, 0.9), MaskPath::ellipse(Vec2::new(0.5, 0.5), Vec2::new(0.2, 0.3))] {
+            let b = encode(&path);
+            let count = u32::from_le_bytes([b[9], b[10], b[11], b[12]]) as usize;
+            assert_eq!((b[8], count), (0x56, b.len() - 13), "{} points", path.len());
+            assert_eq!(decode(&b).map(|p| p.len()), Some(path.len()));
+        }
+        // a twelve-point pen mask as Premiere saved one: 345
+        let twelve = MaskPath { vertices: (0..12).map(|k| MaskVertex::corner(Vec2::new(f64::from(k) / 12.0, 0.5))).collect(), closed: true };
+        assert_eq!(&encode(&twelve)[8..13], &[0x56, 0x59, 0x01, 0, 0]);
     }
 
     #[test]

@@ -919,9 +919,11 @@ impl<'a, 'i> Writer<'a, 'i> {
         crate::prproj::binary_in(self.payloads.get_or_insert_with(|| crate::prproj::payloads(root)), el)
     }
 
-    /// Write what changed in an effect's masks: Feather, Opacity, Expansion and Inverted are
-    /// written; a changed shape, or masks added or removed in FilmCraft, are reported (Premiere
-    /// keeps its own).
+    /// Write an effect's masks. Premiere's masks that FilmCraft holds take FilmCraft's settings
+    /// and shape (a changed shape is written as its path with the mask's own transform reset);
+    /// masks added in FilmCraft are copies of a mask component of this project (else one
+    /// borrowed from another of the user's projects) with every setting written; masks removed
+    /// in FilmCraft leave the effect's list. Masks FilmCraft does not hold (Object masks) stay.
     fn masks(&mut self, comp: &prproj_fx::Component<'a, 'i>, e: &filmcraft_project::EffectInstance, ctx: &Ctx, copies: &HashMap<&'a str, usize>, clip: &str) {
         if e.masks.is_empty() && prproj_mask::components(&self.ix, comp.node).is_empty() {
             return;
@@ -930,40 +932,262 @@ impl<'a, 'i> Writer<'a, 'i> {
         let map = self.payloads.get_or_insert_with(|| crate::prproj::payloads(root));
         let each = prproj_mask::read_each(&self.ix, comp.node, ctx, &mut |n| crate::prproj::binary_in(map, n));
         let carried: Vec<(Node<'a, 'i>, filmcraft_project::Mask)> = each.into_iter().filter_map(|(n, m)| m.ok().map(|m| (n, m))).collect();
-        let effect = comp.label().to_string();
-        if carried.len() != e.masks.len() {
-            self.report.warn(format!(
-                "\"{clip}\": masks added to or removed from \"{effect}\" in FilmCraft are not written to Premiere projects yet; Premiere keeps its own"
-            ));
-            return;
-        }
         for ((node, pr), fc) in carried.iter().zip(&e.masks) {
             if prproj_mask::same(pr, fc) {
                 continue;
             }
+            self.mask_settings(*node, fc, ctx, copies, clip);
             if !prproj_mask::same_shape(pr, fc) {
-                self.report.warn(format!(
-                    "\"{clip}\": a mask shape changed on \"{effect}\" in FilmCraft is not written to Premiere projects yet; Premiere keeps its own"
-                ));
-            }
-            let params: [(&str, &filmcraft_project::Param, prproj_fx::Conv); 3] = [
-                (prproj_mask::FEATHER, &fc.feather, prproj_fx::Conv::Float),
-                (prproj_mask::OPACITY, &fc.opacity, prproj_fx::Conv::Float),
-                (prproj_mask::EXPANSION, &fc.expansion, prproj_fx::Conv::Float),
-            ];
-            let inverted = filmcraft_project::Param::new(filmcraft_project::ParamValue::Bool(fc.inverted));
-            for (id, value, conv) in params.into_iter().chain(std::iter::once((prproj_mask::INVERTED, &inverted, prproj_fx::Conv::Bool))) {
-                let Some(pnode) = prproj_mask::param(&self.ix, *node, id) else { continue };
-                let Some(want) = prproj_fx::from_param(value, conv, ctx) else { continue };
-                let have = prproj_fx::decode(pnode, conv);
-                if have.as_ref().is_some_and(|h| prproj_fx::same(h, &want, ctx)) {
-                    continue;
-                }
-                let t = prproj_fx::encode(pnode, have.as_ref(), &want, ctx);
-                let pi = self.inst_of(pnode, copies);
-                self.write_param(pi, pnode, &t);
+                self.mask_shape(*node, fc, ctx, copies, clip);
             }
         }
+        if carried.len() == e.masks.len() {
+            return;
+        }
+        // the effect's list: what it held, less the masks removed in FilmCraft, then the new ones
+        let dropped: HashSet<&str> = carried.iter().skip(e.masks.len()).filter_map(|(n, _)| n.attribute("ObjectID")).collect();
+        let mut ids: Vec<String> = Vec::new();
+        for n in self.ix.list(comp.node, &["SubComponents"], "SubComponent") {
+            let Some(id) = n.attribute("ObjectID") else { continue };
+            if dropped.contains(id) {
+                continue;
+            }
+            ids.push(match copies.get(id) {
+                Some(i) => self.id_of(*i),
+                None => id.to_string(),
+            });
+        }
+        let mut added = 0usize;
+        for fc in e.masks.iter().skip(carried.len()) {
+            let number = prproj_mask::components(&self.ix, comp.node).len() - dropped.len() + added + 1;
+            let Some(id) = self.new_mask(fc, ctx, number, clip) else { break };
+            ids.push(id);
+            added += 1;
+        }
+        let ci = self.inst_of(comp.node, copies);
+        self.set_subcomponents(ci, comp.node, &ids);
+        if added > 0 {
+            self.report.info(format!("\"{clip}\": {added} mask(s) added in FilmCraft written to \"{}\"", comp.label()));
+        }
+        if !dropped.is_empty() {
+            self.report.info(format!("\"{clip}\": {} mask(s) removed in FilmCraft removed from \"{}\"", dropped.len(), comp.label()));
+        }
+    }
+
+    /// Set (or make, or remove when `ids` is empty) a component's `SubComponents` list.
+    fn set_subcomponents(&mut self, ci: usize, comp: Node<'a, 'i>, ids: &[String]) {
+        let children: String = ids.iter().enumerate().map(|(i, id)| format!("<SubComponent Index=\"{i}\" ObjectRef=\"{id}\"/>")).collect();
+        match child(comp, "SubComponents") {
+            Some(sub) if ids.is_empty() => self.remove(ci, sub),
+            Some(sub) => self.set_list(ci, sub, &children),
+            None if ids.is_empty() => {}
+            // after the component's own body, where Premiere has it
+            None => match child(comp, "Component") {
+                Some(body) => {
+                    let at = body.range().end;
+                    self.edit(ci, at..at, format!("<SubComponents Version=\"1\">{children}</SubComponents>"));
+                }
+                None => self.insert(ci, comp, &format!("<SubComponents Version=\"1\">{children}</SubComponents>")),
+            },
+        }
+    }
+
+    /// A mask component of this document to copy for a mask added in FilmCraft (one an effect
+    /// holds, see [`prproj_mask::can_model`]): one with nothing animated when there is one.
+    fn mask_model(&self) -> Option<Node<'a, 'i>> {
+        let animated = |m: Node<'a, 'i>| {
+            child(m, "Component").is_some_and(|body| self.ix.list(body, &["Params"], "Param").iter().any(|p| child(*p, "Keyframes").is_some()))
+        };
+        self.root
+            .children()
+            .filter(|n| n.has_tag_name("VideoFilterComponent"))
+            .filter(|n| path_text(*n, &["MatchName"]).map(str::trim) == Some(prproj_mask::MASK_COMPONENT))
+            .filter(|n| prproj_mask::can_model(&self.ix, *n))
+            .min_by_key(|n| animated(*n))
+    }
+
+    /// A new mask component for `fc` (a copy of [`Self::mask_model`] with all of FilmCraft's
+    /// settings); its id, or `None` when there is no model (one is borrowed on a second pass).
+    fn new_mask(&mut self, fc: &filmcraft_project::Mask, ctx: &Ctx, number: usize, clip: &str) -> Option<String> {
+        let Some(model) = self.mask_model() else {
+            self.missing.insert(crate::prproj_new::Need::Mask);
+            self.report.warn(format!(
+                "\"{clip}\": masks added in FilmCraft were not written: neither this Premiere project nor the others FilmCraft has opened has a mask to model them on (draw one in Premiere once, or open a Premiere project with a mask in FilmCraft)"
+            ));
+            return None;
+        };
+        let mc = self.clone_owned(model, &[]);
+        let mi = self.inst_of(model, &mc);
+        let body = child(model, "Component");
+        // none of the model's animation is the new mask's (what is written below replaces it)
+        const WRITTEN: [&str; 13] = [
+            prproj_mask::PATH,
+            prproj_mask::POSITION,
+            prproj_mask::ANCHOR,
+            prproj_mask::ROTATION,
+            prproj_mask::FEATHER,
+            prproj_mask::OPACITY,
+            prproj_mask::EXPANSION,
+            prproj_mask::INVERTED,
+            prproj_mask::BLEND_MODE,
+            prproj_mask::TYPE,
+            prproj_mask::SCALE_HEIGHT,
+            prproj_mask::SCALE_WIDTH,
+            prproj_mask::TRACKER_STATE,
+        ];
+        for p in body.map(|b| self.ix.list(b, &["Params"], "Param")).unwrap_or_default() {
+            if child_text(p, "ParameterID").is_some_and(|id| WRITTEN.contains(&id.trim())) {
+                continue;
+            }
+            if let Some(k) = child(p, "Keyframes") {
+                let pi = self.inst_of(p, &mc);
+                self.remove(pi, k);
+                if let Some(v) = child(p, "IsTimeVarying") {
+                    self.set_text(pi, v, "false");
+                }
+            }
+        }
+        // its own tracker
+        if let Some(p) = prproj_mask::param(&self.ix, model, prproj_mask::TRACKER_STATE)
+            && let Some(v) = child(p, "StartKeyframeValue")
+            && let Some(bytes) = self.binary(v)
+        {
+            let uuid = self.uuid();
+            if let Some(fresh) = prproj_mask::with_tracker_id(&bytes, &uuid) {
+                let pi = self.inst_of(p, &mc);
+                self.set_binary_value(pi, v, &fresh);
+            }
+        }
+        self.mask_settings(model, fc, ctx, &mc, clip);
+        self.mask_shape(model, fc, ctx, &mc, clip);
+        let _ = self.mask_value(
+            model,
+            prproj_mask::TYPE,
+            &filmcraft_project::Param::new(filmcraft_project::ParamValue::Choice(prproj_mask::FREE_FORM)),
+            prproj_fx::Conv::Choice(5),
+            ctx,
+            &mc,
+        );
+        if let Some(b) = body {
+            self.set_child(mi, b, "InstanceName", &format!("{number:02}"));
+        }
+        Some(self.id_of(mi))
+    }
+
+    /// A mask parameter (by `ParameterID`) set to `value` where it differs; `false` when the mask
+    /// has no such parameter.
+    fn mask_value(
+        &mut self,
+        mask: Node<'a, 'i>,
+        id: &str,
+        value: &filmcraft_project::Param,
+        conv: prproj_fx::Conv,
+        ctx: &Ctx,
+        copies: &HashMap<&'a str, usize>,
+    ) -> bool {
+        let Some(pnode) = prproj_mask::param(&self.ix, mask, id) else { return false };
+        let Some(want) = prproj_fx::from_param(value, conv, ctx) else { return true };
+        let have = prproj_fx::decode(pnode, conv);
+        if have.as_ref().is_some_and(|h| prproj_fx::same(h, &want, ctx)) && child(pnode, "Keyframes").is_none() == value.keyframes.is_empty() {
+            return true;
+        }
+        let t = prproj_fx::encode(pnode, have.as_ref(), &want, ctx);
+        let pi = self.inst_of(pnode, copies);
+        self.write_param(pi, pnode, &t);
+        true
+    }
+
+    /// A mask's Feather, Opacity, Expansion, Inverted and how it combines.
+    fn mask_settings(&mut self, mask: Node<'a, 'i>, fc: &filmcraft_project::Mask, ctx: &Ctx, copies: &HashMap<&'a str, usize>, clip: &str) {
+        use filmcraft_project::{Param, ParamValue};
+        use prproj_fx::Conv;
+        let inverted = Param::new(ParamValue::Bool(fc.inverted));
+        // (Premiere's default for each: a mask without the parameter has that)
+        let settings: [(&str, &str, &Param, Conv, ParamValue); 4] = [
+            ("Feather", prproj_mask::FEATHER, &fc.feather, Conv::Float, ParamValue::Float(0.0)),
+            ("Opacity", prproj_mask::OPACITY, &fc.opacity, Conv::Float, ParamValue::Float(100.0)),
+            ("Expansion", prproj_mask::EXPANSION, &fc.expansion, Conv::Float, ParamValue::Float(0.0)),
+            ("Inverted", prproj_mask::INVERTED, &inverted, Conv::Bool, ParamValue::Bool(false)),
+        ];
+        let mut lost = Vec::new();
+        for (name, id, value, conv, default) in settings {
+            if !self.mask_value(mask, id, value, conv, ctx, copies) && (value.value != default || !value.keyframes.is_empty()) {
+                lost.push(name);
+            }
+        }
+        if !lost.is_empty() {
+            self.report.warn(format!("\"{clip}\": mask {} not written (the Premiere mask it is written into has no such setting)", lost.join(", ")));
+        }
+        // Premiere's masks add up (Blend Mode 0, the only one seen in saved projects)
+        if fc.mode != filmcraft_project::MaskMode::Add {
+            self.report.warn(format!("\"{clip}\": a mask set to {} in FilmCraft is written as Add, the way Premiere combines masks", fc.mode.label()));
+        }
+        let _ = self.mask_value(mask, prproj_mask::BLEND_MODE, &Param::new(ParamValue::Choice(0)), Conv::Choice(3), ctx, copies);
+    }
+
+    /// A mask's shape: FilmCraft's path (with its keyframes) and the mask's own transform reset,
+    /// since FilmCraft's path already has it applied.
+    fn mask_shape(&mut self, mask: Node<'a, 'i>, fc: &filmcraft_project::Mask, ctx: &Ctx, copies: &HashMap<&'a str, usize>, clip: &str) {
+        use filmcraft_project::{Param, ParamValue};
+        use prproj_fx::Conv;
+        let Some(pnode) = prproj_mask::param(&self.ix, mask, prproj_mask::PATH) else { return };
+        let (w, h) = ctx.src;
+        let norm = |v: &ParamValue| match v {
+            ParamValue::Path(p) => prproj_mask::normalised(p, w, h),
+            _ => None,
+        };
+        let Some(start) = norm(&fc.path.value) else {
+            self.report.warn(format!("\"{clip}\": a mask shape could not be written (its clip's picture has no size)"));
+            return;
+        };
+        let mut keys = String::new();
+        for k in &fc.path.keyframes {
+            let Some(p) = norm(&k.value) else { continue };
+            let b = prproj_mask::encode(&p);
+            keys.push_str(&format!("{},{};", prproj_fx::key_time(k.time.0), crate::prproj_text::base64_encode(&b)));
+        }
+        let pi = self.inst_of(pnode, copies);
+        let bytes = prproj_mask::encode(&start);
+        match child(pnode, "StartKeyframeValue") {
+            Some(v) => self.set_binary_value(pi, v, &bytes),
+            None => {
+                let hash = crate::prproj_title::binary_hash(&bytes);
+                self.insert(
+                    pi,
+                    pnode,
+                    &format!(
+                        "<StartKeyframeValue Encoding=\"base64\" BinaryHash=\"{hash}\">{}</StartKeyframeValue>",
+                        crate::prproj_text::base64_encode(&bytes)
+                    ),
+                );
+            }
+        }
+        match (keys.is_empty(), child(pnode, "Keyframes")) {
+            (false, Some(n)) => self.set_text(pi, n, &keys),
+            (false, None) => self.insert(pi, pnode, &format!("<Keyframes>{}</Keyframes>", escape(&keys))),
+            (true, Some(n)) => self.remove(pi, n),
+            (true, None) => {}
+        }
+        match child(pnode, "IsTimeVarying") {
+            Some(n) => self.set_text(pi, n, if keys.is_empty() { "false" } else { "true" }),
+            None if !keys.is_empty() => self.insert(pi, pnode, "<IsTimeVarying>true</IsTimeVarying>"),
+            None => {}
+        }
+        // the transform: Position on the Anchor Point, unscaled, unrotated
+        let origin = Param::new(ParamValue::Vec2(filmcraft_geom::Vec2::ZERO));
+        let _ = self.mask_value(mask, prproj_mask::POSITION, &origin, Conv::SourcePoint, ctx, copies);
+        let _ = self.mask_value(mask, prproj_mask::ANCHOR, &origin, Conv::SourcePoint, ctx, copies);
+        let full = Param::new(ParamValue::Float(100.0));
+        let _ = self.mask_value(mask, prproj_mask::SCALE_WIDTH, &full, Conv::Float, ctx, copies);
+        let _ = self.mask_value(mask, prproj_mask::SCALE_HEIGHT, &full, Conv::Float, ctx, copies);
+        let _ = self.mask_value(mask, prproj_mask::ROTATION, &Param::new(ParamValue::Float(0.0)), Conv::Float, ctx, copies);
+    }
+
+    /// Replace a base64 value element with `bytes` (written in place, with their hash).
+    fn set_binary_value(&mut self, inst: usize, el: Node<'a, 'i>, bytes: &[u8]) {
+        let hash = crate::prproj_title::binary_hash(bytes);
+        let name = el.tag_name().name();
+        self.edit(inst, el.range(), format!("<{name} Encoding=\"base64\" BinaryHash=\"{hash}\">{}</{name}>", crate::prproj_text::base64_encode(bytes)));
     }
 
     /// A title's text and formatting: FilmCraft's text layer written as the title's `Source Text`
@@ -2194,15 +2418,15 @@ impl<'a, 'i> Writer<'a, 'i> {
                 ));
                 continue;
             };
-            // the model's own masks are not the new effect's
+            // the model's own masks are not the new effect's: it gets FilmCraft's
             let model_copies = self.clone_owned(model.node, &["SubComponents"]);
             let ci = self.inst_of(model.node, &model_copies);
-            if let Some(sub) = child(model.node, "SubComponents") {
-                self.remove(ci, sub);
+            let mut mask_ids = Vec::new();
+            for (k, m) in e.masks.iter().enumerate() {
+                let Some(id) = self.new_mask(m, &ctx, k + 1, &c.name) else { break };
+                mask_ids.push(id);
             }
-            if !e.masks.is_empty() {
-                self.report.warn(format!("\"{}\": the masks of \"{}\" added in FilmCraft are not written to Premiere projects yet", c.name, def.name));
-            }
+            self.set_subcomponents(ci, model.node, &mask_ids);
             if let Some(idn) = self.ix.at(model.node, &["Component", "ID"]).or_else(|| self.ix.at(model.node, &["AudioComponent", "Component", "ID"])) {
                 self.set_text(ci, idn, &next_component_id.to_string());
             }

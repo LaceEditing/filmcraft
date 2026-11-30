@@ -143,8 +143,9 @@ pub fn create(project: &Project, opts: &CreateOptions) -> Result<(Vec<u8>, Repor
     }
     if !grafts.is_empty() {
         let effects = grafts.iter().filter(|g| matches!(g.what, Need::Effect(_))).count();
-        let transitions = grafts.len() - effects;
-        report.info(format!("{effects} effect(s) and {transitions} transition type(s) were laid out as in your Premiere projects"));
+        let transitions = grafts.iter().filter(|g| matches!(g.what, Need::Transition(..))).count();
+        let masks = if grafts.iter().any(|g| g.what == Need::Mask) { " (and masks)" } else { "" };
+        report.info(format!("{effects} effect(s) and {transitions} transition type(s){masks} were laid out as in your Premiere projects"));
     }
     let (media_uids, sequence_uids) = (std::mem::take(&mut seed.media_uid), std::mem::take(&mut seed.sequence_uid));
     report.entries.extend(std::mem::take(&mut seed.report.entries));
@@ -163,7 +164,10 @@ pub fn create(project: &Project, opts: &CreateOptions) -> Result<(Vec<u8>, Repor
     let (bytes, written) = crate::prproj_write::export(&work, text.as_bytes(), &[], opts.dest_dir.as_deref())?;
     // every effect and transition of a new project is modelled on a borrowed layout: the writer's
     // notes saying so for each clip are no news here
-    let modelled = |e: &crate::ReportEntry| e.level == crate::Level::Info && (e.message.starts_with("added \"") || e.message.starts_with("added a "));
+    let modelled = |e: &crate::ReportEntry| {
+        e.level == crate::Level::Info
+            && (e.message.starts_with("added \"") || e.message.starts_with("added a ") || e.message.contains("mask(s) added in FilmCraft written"))
+    };
     report.entries.extend(written.entries.into_iter().filter(|e| !modelled(e)));
     let (xml, _) = prproj_graph::decompress(&bytes)?;
     let xml = String::from_utf8(xml).map_err(|_| Error::Other("Premiere Pro project: the written project is not UTF-8".into()))?;
@@ -238,9 +242,6 @@ fn prepare(project: &Project, report: &mut Report, have: &HashSet<Need>) -> Proj
                     }
                 });
                 for e in &c.effects {
-                    if !e.masks.is_empty() {
-                        *unwritten.entry("masks").or_insert(0) += 1;
-                    }
                     let changed = |p: &str| {
                         let def =
                             filmcraft_project::effect::find_effect(&e.effect).and_then(|d| d.params.iter().find(|x| x.id == p)).map(|x| x.default.clone());
@@ -325,6 +326,8 @@ pub(crate) enum Need {
     Effect(&'static str),
     /// A transition (lower-case display name, audio).
     Transition(String, bool),
+    /// A mask (`AE.ADBE AEMask2`), for masks drawn in FilmCraft.
+    Mask,
 }
 
 impl Need {
@@ -345,6 +348,9 @@ fn needs(project: &Project) -> BTreeSet<Need> {
                 for e in &c.effects {
                     if let Some(d) = filmcraft_project::effect::find_effect(&e.effect).filter(|d| !d.intrinsic || written_vector_motion(e)) {
                         out.insert(Need::Effect(d.id));
+                    }
+                    if !e.masks.is_empty() {
+                        out.insert(Need::Mask);
                     }
                 }
             }
@@ -473,6 +479,13 @@ fn scan(bytes: &[u8], want: &dyn Fn(&Need) -> bool, best: &mut BTreeMap<Need, (u
     for n in root.children().filter(Node::is_element) {
         let tag = n.tag_name().name();
         let need = match tag {
+            // a mask an effect holds (every setting of a copy is written)
+            "VideoFilterComponent" if crate::xml::path_text(n, &["MatchName"]).map(str::trim) == Some(crate::prproj_mask::MASK_COMPONENT) => {
+                if !crate::prproj_mask::can_model(&ix, n) {
+                    continue;
+                }
+                Need::Mask
+            }
             "VideoFilterComponent" | "AudioFilterComponent" => {
                 let Some(c) = crate::prproj_fx::component(&ix, n) else { continue };
                 let target = c.target();
@@ -1990,6 +2003,7 @@ impl Need {
         let raw = match self {
             Need::Effect(id) => format!("effect.{id}"),
             Need::Transition(name, audio) => format!("transition.{}.{name}", if *audio { "audio" } else { "video" }),
+            Need::Mask => "mask".to_string(),
         };
         raw.chars().map(|c| if c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | ' ') { c } else { '_' }).collect()
     }
