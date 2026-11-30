@@ -141,6 +141,11 @@ committed).
   `PreviewItems` = cached renders) → `VideoClipTrack` / `AudioClipTrack` →
   `ClipTrack/ClipItems/TrackItems` and `ClipTrack/TransitionItems/TrackItems`. Premiere allows
   clips to overlap on a track; FilmCraft cannot, so the importer moves such a clip to a free track.
+- `VideoTrackGroup/PixelAspectRatio` (`n,d`; absent in most sequences) is the sequence's pixel
+  aspect ratio. Premiere's D1/DV PAL ratio, `768,702` (1.0940), is what it gives a file whose
+  pixels are flagged 16:15, and such a clip fills a sequence made for it pixel for pixel; FilmCraft
+  takes a file's ratio from the file, so `768,702` is read as 16:15. (It was not read at all: such
+  a clip came in 6.7 % too wide, in a sequence of square pixels.)
 - A `FrameRate` is the frame's length in whole ticks. A rate whose frame is not a whole number of
   ticks is cut short (2997/100 fps: 8 475 675 675), and a clip Premiere measures at an odd rate
   has an odd length (a stock clip in a project Premiere Pro 2027 saved: 8 475 650 266, 29.970 09

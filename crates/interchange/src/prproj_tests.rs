@@ -414,6 +414,32 @@ fn rates_from_ticks_per_frame_are_exact() {
     assert_eq!(frame_rect(Some("10,10,5,5")), None);
 }
 
+/// A sequence's pixel aspect ratio was not read: a clip with 16:15 pixels in a sequence Premiere
+/// made for it (768,702, its name for the same pixels) came in 6.7 % too wide, in a sequence
+/// of square pixels.
+#[test]
+fn a_sequences_pixel_aspect_ratio_is_read() {
+    let with = |par: &str| {
+        doc().replace(
+            "<FrameRect>0,0,1920,1080</FrameRect></VideoTrackGroup>",
+            &format!("<FrameRect>0,0,1920,1080</FrameRect><PixelAspectRatio>{par}</PixelAspectRatio></VideoTrackGroup>"),
+        )
+    };
+    let par_of = |text: String| {
+        let (imp, _) = import(text.as_bytes(), None);
+        imp.project.sequence(imp.sequences[0]).unwrap().settings.par
+    };
+    assert_eq!(par_of(doc()), (1, 1));
+    assert_eq!(par_of(with("1,1")), (1, 1));
+    assert_eq!(par_of(with("768,702")), (16, 15));
+    assert_eq!(par_of(with("10,11")), (10, 11));
+    assert_eq!(par_of(with("4,3")), (4, 3));
+    // nonsense leaves square pixels
+    for bad in ["0,1", "1,0", "1000,1", "x,1", "7", "", "-4,3", "4294967296,1"] {
+        assert_eq!(par_of(with(bad)), (1, 1), "{bad:?}");
+    }
+}
+
 /// A frame length that is not a divisor of the tick rate (a stock clip Premiere Pro 2027 measured
 /// at 29.970 09 fps: 8 475 650 266 ticks) read back exactly is a rate with eleven-digit terms, and
 /// opening the project failed: "invalid imported sequence settings".

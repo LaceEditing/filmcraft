@@ -557,6 +557,9 @@ impl<'a, 'i, 'r> Imp<'a, 'i, 'r> {
         let (w, h) = vg.and_then(|g| frame_rect(child_text(g, "FrameRect"))).unwrap_or((1920, 1080));
         let rate = vg.and_then(|g| path_text(g, &["TrackGroup", "FrameRate"])).and_then(parse_i64).and_then(rate_of).unwrap_or(FrameRate::FPS_24);
         let mut settings = settings_for(rate, w, h, false);
+        if let Some(par) = vg.and_then(|g| child_text(g, "PixelAspectRatio")).and_then(pixel_aspect) {
+            settings.par = par;
+        }
         if let Some(t) = prproj_graph::track_group(&self.ix, seq, "AudioTrackGroup")
             .and_then(|g| path_text(g, &["TrackGroup", "FrameRate"]))
             .and_then(parse_i64)
@@ -1053,6 +1056,21 @@ pub(crate) fn frame_rect(s: Option<&str>) -> Option<(u32, u32)> {
     let (l, t, r, b) = (*v.first()?, *v.get(1)?, *v.get(2)?, *v.get(3)?);
     let (w, h) = (r.checked_sub(l)?, b.checked_sub(t)?);
     (w > 0 && h > 0 && w <= 65_536 && h <= 65_536).then_some((w as u32, h as u32))
+}
+
+/// A sequence's `PixelAspectRatio` (`"768,702"`) as a pixel aspect ratio.
+///
+/// Premiere's D1/DV PAL ratio, 768/702 (1.0940), is what it gives a file whose pixels are flagged
+/// 16:15 (a stock clip in a project Premiere Pro 2027 saved: the clip and its sequence both say
+/// 768,702, and the clip fills the frame pixel for pixel). FilmCraft takes a file's ratio from
+/// the file, so that sequence ratio is read as 16:15, and the clip fits it the same way.
+pub(crate) fn pixel_aspect(s: &str) -> Option<(u32, u32)> {
+    let (n, d) = s.split_once(',')?;
+    let par = match (n.trim().parse::<u32>().ok()?, d.trim().parse::<u32>().ok()?) {
+        (768, 702) => (16, 15),
+        other => other,
+    };
+    Some(filmcraft_project::sane_par(par))
 }
 
 /// Ticks per frame → frame rate (exact: 8 467 200 000 → 30, 10 594 584 000 → 24000/1001).
