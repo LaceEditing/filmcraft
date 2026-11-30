@@ -177,7 +177,7 @@ fn box_pass(src: &[f32], dst: &mut [f32], lines: Lines, r: usize) {
 /// Blur a mask with three box passes per axis (≈ Gaussian of standard deviation `sigma`).
 pub fn blur(m: &Mask, sigma: f32) -> Mask {
     // (NaN and anything below a third of a pixel leave it as it is)
-    if !(sigma >= 0.3) || m.w == 0 || m.h == 0 {
+    if sigma.is_nan() || sigma < 0.3 || m.w == 0 || m.h == 0 {
         return m.clone();
     }
     // beyond a few mask sizes every radius gives the same (flat) result
