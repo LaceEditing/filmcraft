@@ -104,10 +104,11 @@ fn legacy(id: &str, e: &EffectInstance, a: &Image, b: &Image, p: f32) -> Image {
     let pd = p as f64;
     match id {
         // Premiere Pro 27.0 mixes a Cross Dissolve's sides on the 8-bit values themselves and a Film
-        // Dissolve's on its linear light (a 2.4 power): measured on 17 x 17 grids of levels. The
-        // legacy ones keep FilmCraft's earlier maths.
-        "cross_dissolve" if e.effect == "cross_dissolve" => mixed(a, b, p, crate::blend::code_lerp),
-        "cross_dissolve" => masked(a, b, |_, _| p),
+        // Dissolve's on its linear light (a 2.4 power): measured on 17 x 17 grids of levels. Its
+        // Cross Dissolve (Legacy) mixes on the 8-bit values too, at an even pace (`p` straight,
+        // not eased): measured the same way, FilmCraft's earlier linear-light mix was up to 73
+        // levels off mid-way. The other legacy ones keep FilmCraft's earlier maths.
+        "cross_dissolve" => mixed(a, b, p, crate::blend::code_lerp),
         "film_dissolve" if e.effect == "film_dissolve" => mixed(a, b, p, crate::blend::curve_lerp),
         "film_dissolve" => {
             // blend in a gamma-2.2-like space for a filmic, less-dippy dissolve

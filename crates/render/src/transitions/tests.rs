@@ -267,11 +267,15 @@ fn modern_and_legacy_ids_are_distinct_renders() {
         let l = apply(&filmcraft_project::find_effect(legacy).unwrap().instance(), &a, &b, 0.4);
         assert!(mean_abs(&m, &l) > 1e-4, "{modern} vs {legacy}");
     }
-    // the legacy dissolves keep their exact maths
+    // Cross Dissolve (Legacy) mixes the code values, as Premiere Pro 2027's (before: linear light)
     let e = filmcraft_project::find_effect("cross_dissolve_legacy").unwrap().instance();
     let m = apply(&e, &a, &b, 0.25);
-    let want = a.clone().lerp(&b, 0.25);
+    let mut want = Image::new(a.w, a.h);
+    for ((o, x), y) in want.px.as_chunks_mut::<4>().0.iter_mut().zip(a.px.as_chunks::<4>().0).zip(b.px.as_chunks::<4>().0) {
+        *o = crate::blend::code_lerp(*x, *y, 0.25);
+    }
     assert!(mean_abs(&m, &want) < 1e-6);
+    assert!(mean_abs(&m, &a.clone().lerp(&b, 0.25)) > 1e-3, "not the linear-light mix");
 }
 
 /// A jump cut (256×144): a static background with a 64×72 subject whose left edge is at `x0`;
