@@ -1,5 +1,7 @@
-//! GPU mask coverage and masked-effect mixing (WGSL compute), the counterpart of
-//! [`filmcraft_render::mask`]. Tested for parity with the CPU path.
+//! GPU mask coverage and masked-effect mixing, the counterpart of [`filmcraft_render::mask`]: the
+//! WGSL compute shader gives each mask's hard coverage; feathering (a blur of that plane),
+//! inversion, opacity and the modes are [`filmcraft_render::mask::combine`]'s, shared with the CPU
+//! path. Tested for parity with it.
 
 use filmcraft_render::mask::FlatMask;
 
@@ -60,12 +62,27 @@ impl GpuMask {
 
     /// Combined coverage of `masks` over `w`×`h` pixels (`None` without active masks).
     pub fn coverage(&self, masks: &[FlatMask], w: usize, h: usize) -> Option<Vec<f32>> {
-        self.run(masks, w, h, None).map(|(cov, _)| cov)
+        filmcraft_render::mask::combine(masks, w, h, |m| {
+            // the shape alone: the shader's coverage of an unfeathered, uninverted, opaque mask
+            let hard = FlatMask { feather: 0.0, opacity: 1.0, inverted: false, mode: filmcraft_project::MaskMode::Add, ..m.clone() };
+            self.run(std::slice::from_ref(&hard), w, h, None).map(|(cov, _)| cov)
+        })
     }
 
     /// `lerp(original, effected, coverage)` on premultiplied RGBA f32 pixels (a masked effect).
     pub fn mix(&self, masks: &[FlatMask], w: usize, h: usize, original: &[f32], effected: &[f32]) -> Option<Vec<f32>> {
-        self.run(masks, w, h, Some((original, effected))).map(|(_, px)| px)
+        let n = w.checked_mul(h)?;
+        if original.len() != n * 4 || effected.len() != n * 4 {
+            return None;
+        }
+        let cov = self.coverage(masks, w, h)?;
+        let mut out = effected.to_vec();
+        for ((p, o), c) in out.as_chunks_mut::<4>().0.iter_mut().zip(original.as_chunks::<4>().0).zip(&cov) {
+            for (v, o) in p.iter_mut().zip(o) {
+                *v = o + (*v - o) * c;
+            }
+        }
+        Some(out)
     }
 
     fn run(&self, masks: &[FlatMask], w: usize, h: usize, mix: Option<(&[f32], &[f32])>) -> Option<(Vec<f32>, Vec<f32>)> {

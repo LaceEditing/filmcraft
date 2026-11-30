@@ -2,21 +2,13 @@
 //!
 //! Each [`Mask`] is flattened to a polygon in working-image pixels (chord error ≤ 0.05 px). For
 //! a pixel centre `p` the signed distance `sd` to the polygon (positive inside, nonzero winding)
-//! gives the coverage
-//!
-//! ```text
-//! s  = sd + expansion
-//! w  = max(feather, 1)
-//! u  = clamp(s / w + 0.5, 0, 1)
-//! c  = lerp(u, smoothstep(u), min(feather, 1))
-//! m  = opacity · (inverted ? 1 − c : c)
-//! ```
-//!
-//! so a hard mask (feather 0) is the analytic box-filtered coverage of the edge (a one-pixel
-//! linear ramp across the boundary: exact for straight edges, antialiased everywhere), and a
-//! feathered mask falls off smoothly over `feather` pixels centred on the (expanded) edge — a true
-//! distance falloff, so corners round off and the width is the same along the whole contour.
-//! Masks combine top to bottom with their [`MaskMode`]. All of this runs in linear light on the
+//! gives the mask's hard coverage `u = clamp(sd + expansion + 0.5, 0, 1)`: the analytic
+//! box-filtered coverage of the (expanded) edge, a one-pixel ramp across it. Its Feather blurs
+//! that plane with a Gaussian of σ = [`FEATHER_SIGMA`] × Feather, as Premiere Pro feathers (its
+//! 2027 renders of feathered ellipses, rectangles and triangles: a corner falls to a quarter, a
+//! wide feather on a curve narrows it, which a falloff over the distance to the edge does not
+//! do); then `m = opacity · (inverted ? 1 − c : c)`. Masks combine top to bottom with their
+//! [`MaskMode`]. All of this runs in linear light on the
 //! premultiplied working image: a masked effect is `lerp(original, effected, coverage)` per
 //! channel, an opacity mask scales the layer's premultiplied pixels.
 
@@ -75,22 +67,15 @@ pub fn erf(x: f32) -> f32 {
     if x < 0.0 { -y } else { y }
 }
 
-/// The falloff of a signed (expanded) distance for a feather width: a one-pixel antialiased edge
-/// at Feather 0, Premiere's Gaussian edge from Feather 1 (blended in between).
+/// Hard coverage of a signed (expanded) distance: a one-pixel antialiased edge.
 #[inline]
-pub fn falloff(s: f32, feather: f32) -> f32 {
-    let u = (s + 0.5).clamp(0.0, 1.0);
-    if feather <= 0.0 {
-        return u;
-    }
-    let sigma = (FEATHER_SIGMA * feather).max(0.3);
-    let g = 0.5 * (1.0 + erf(s / (sigma * std::f32::consts::SQRT_2)));
-    u + (g - u) * feather.min(1.0)
+pub fn edge(s: f32) -> f32 {
+    (s + 0.5).clamp(0.0, 1.0)
 }
 
-/// Distance band beyond which coverage is saturated (0 or 1): four σ of the feather.
+/// Distance band beyond which hard coverage is saturated (0 or 1).
 fn band(m: &FlatMask) -> f32 {
-    m.expansion.abs() + (4.0 * FEATHER_SIGMA * m.feather).max(0.5) + 1.0
+    m.expansion.abs() + 1.5
 }
 
 #[inline]
@@ -103,16 +88,14 @@ fn seg_dist2(px: f32, py: f32, a: [f32; 2], b: [f32; 2]) -> f32 {
     ex * ex + ey * ey
 }
 
-/// Coverage of one mask for row `y` into `out` (length = width). Reference per-row algorithm:
-/// winding from the row's sorted edge crossings, distance only against edges within the band.
-fn mask_row(m: &FlatMask, y: usize, out: &mut [f32]) {
+/// Hard coverage of one mask for row `y` into `out` (length = width). Reference per-row
+/// algorithm: winding from the row's sorted edge crossings, distance only against edges within
+/// the band.
+fn hard_row(m: &FlatMask, y: usize, out: &mut [f32]) {
     let n = m.pts.len();
     let py = y as f32 + 0.5;
     let b = band(m);
-    let value = |sd: f32| {
-        let c = falloff(sd + m.expansion, m.feather);
-        m.opacity * if m.inverted { 1.0 - c } else { c }
-    };
+    let value = |sd: f32| edge(sd + m.expansion);
     if n < 3 {
         out.fill(value(-b));
         return;
@@ -154,25 +137,52 @@ fn mask_row(m: &FlatMask, y: usize, out: &mut [f32]) {
     }
 }
 
+/// One mask's hard coverage over a `w`×`h` image (its shape and expansion, no feather, opacity
+/// or inversion).
+pub fn hard_plane(m: &FlatMask, w: usize, h: usize) -> Vec<f32> {
+    let mut plane = vec![0.0f32; w.saturating_mul(h)];
+    if w > 0 {
+        plane.par_chunks_mut(w).enumerate().for_each(|(y, row)| hard_row(m, y, row));
+    }
+    plane
+}
+
+/// Combined coverage of `masks` over a `w`×`h` image from each active mask's hard coverage
+/// (`hard`; `None` gives up): feathered (blurred), inverted, scaled by opacity and combined with
+/// its mode. `None` when there is no active mask (the effect applies everywhere).
+pub fn combine(masks: &[FlatMask], w: usize, h: usize, mut hard: impl FnMut(&FlatMask) -> Option<Vec<f32>>) -> Option<Vec<f32>> {
+    let first = masks.iter().find(|m| m.mode != MaskMode::None)?;
+    let n = w.saturating_mul(h);
+    let mut acc = vec![first.mode.start(); n];
+    if n == 0 {
+        return Some(acc);
+    }
+    for m in masks.iter().filter(|m| m.mode != MaskMode::None) {
+        let mut plane = hard(m)?;
+        if plane.len() != n {
+            return None;
+        }
+        let sigma = FEATHER_SIGMA * m.feather;
+        if sigma > 0.3 && sigma.is_finite() {
+            // (a mask running off the frame keeps going: the edge repeats)
+            let mut im = Image { w, h, px: plane.iter().flat_map(|&v| [v, 0.0, 0.0, 0.0]).collect() };
+            crate::effects::gaussian(&mut im, sigma, sigma, true);
+            plane = im.px.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
+        }
+        let (opacity, inverted, mode) = (m.opacity, m.inverted, m.mode);
+        acc.par_iter_mut().zip(plane.par_iter()).for_each(|(a, &c)| {
+            let c = c.clamp(0.0, 1.0);
+            let v = opacity * if inverted { 1.0 - c } else { c };
+            *a = mode.combine(*a, v).clamp(0.0, 1.0);
+        });
+    }
+    Some(acc)
+}
+
 /// Combined coverage of `masks` over a `w`×`h` image, or `None` when there is no active mask
 /// (the effect applies everywhere).
 pub fn coverage(masks: &[FlatMask], w: usize, h: usize) -> Option<Vec<f32>> {
-    let first = masks.iter().find(|m| m.mode != MaskMode::None)?;
-    let start = first.mode.start();
-    let mut acc = vec![start; w * h];
-    if w == 0 {
-        return Some(acc);
-    }
-    acc.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-        let mut tmp = vec![0.0f32; w];
-        for m in masks.iter().filter(|m| m.mode != MaskMode::None) {
-            mask_row(m, y, &mut tmp);
-            for (a, v) in row.iter_mut().zip(&tmp) {
-                *a = m.mode.combine(*a, *v).clamp(0.0, 1.0);
-            }
-        }
-    });
-    Some(acc)
+    combine(masks, w, h, |m| Some(hard_plane(m, w, h)))
 }
 
 /// Coverage of an effect's masks on a working image (`px_scale` working px per clip px).
@@ -224,8 +234,9 @@ pub fn apply_opacity_masks(img: &mut Image, item: &filmcraft_project::TrackItem,
     }
 }
 
-/// Brute-force coverage of one pixel (every edge; the definition the row algorithm and the WGSL
-/// shader implement). For tests and documentation.
+/// Brute-force coverage of one pixel of unfeathered masks (every edge; the definition the row
+/// algorithm and the WGSL shader implement; a feathered mask's coverage is its blurred plane,
+/// which needs the whole image). Feather is ignored. For tests and documentation.
 pub fn coverage_at(masks: &[FlatMask], x: f32, y: f32) -> Option<f32> {
     let first = masks.iter().find(|m| m.mode != MaskMode::None)?;
     let mut acc = first.mode.start();
@@ -246,7 +257,7 @@ pub fn coverage_at(masks: &[FlatMask], x: f32, y: f32) -> Option<f32> {
         }
         let d = if n < 3 { band(m) } else { d2.sqrt().min(band(m)) };
         let sd = if wind != 0 && n >= 3 { d } else { -d };
-        let c = falloff(sd + m.expansion, m.feather);
+        let c = edge(sd + m.expansion);
         let v = m.opacity * if m.inverted { 1.0 - c } else { c };
         acc = m.mode.combine(acc, v).clamp(0.0, 1.0);
     }
@@ -299,9 +310,26 @@ mod tests {
         // 10-90 % across 2.563 σ = 0.928 × Feather (Premiere: 18.7 px at Feather 20)
         let cross = |v: f32| (0..119).find(|&x| at(x + 1) >= v).map(|x| x as f32 + (v - at(x)) / (at(x + 1) - at(x))).unwrap();
         let w = cross(0.9) - cross(0.1);
-        assert!((w - 18.56).abs() < 0.5, "{w}");
+        assert!((w - 18.56).abs() < 0.6, "{w}");
         // saturated four σ away
-        assert!(at(5) < 1e-4 && at(75) > 1.0 - 1e-4, "{} {}", at(5), at(75));
+        assert!(at(5) < 1e-3 && at(75) > 1.0 - 1e-3, "{} {}", at(5), at(75));
+    }
+
+    /// Premiere feathers by blurring the mask, so a square corner falls to a quarter (its 2027
+    /// render: 66 of 255 at the corner of a rectangle feathered 50) and a wide feather pulls a
+    /// curve's edge in. Before, the falloff followed the distance to the edge: half at a corner.
+    #[test]
+    fn a_feathered_corner_falls_to_a_quarter() {
+        let m = mask(MaskPath::rect(100.0, 80.0, 300.0, 240.0), 50.0);
+        let c = effect_coverage(&[m], Tick(0), 1.0, 400, 320).unwrap();
+        let at = |x: usize, y: usize| c[y * 400 + x];
+        let corner = (at(99, 79) + at(100, 80)) / 2.0;
+        assert!((corner - 0.25).abs() < 0.02, "{corner}");
+        assert!((at(99, 160) + at(100, 160) - 1.0).abs() < 0.01, "a straight edge stays at half");
+        // a wide feather on an ellipse: the edge's middle pulls in towards the centre
+        let e = mask(MaskPath::ellipse(Vec2::new(200.0, 160.0), Vec2::new(120.0, 80.0)), 150.0);
+        let c = effect_coverage(&[e], Tick(0), 1.0, 400, 320).unwrap();
+        assert!(c[160 * 400 + 80] < 0.45, "on the edge: {}", c[160 * 400 + 80]);
     }
 
     #[test]
@@ -335,7 +363,7 @@ mod tests {
 
     #[test]
     fn row_algorithm_matches_brute_force() {
-        let mut a = mask(MaskPath::ellipse(Vec2::new(30.0, 25.0), Vec2::new(20.0, 12.0)), 6.0);
+        let mut a = mask(MaskPath::ellipse(Vec2::new(30.0, 25.0), Vec2::new(20.0, 12.0)), 0.0);
         a.expansion.value = filmcraft_project::ParamValue::Float(-2.0);
         let mut b = mask(MaskPath::polygon(&[Vec2::new(5.0, 5.0), Vec2::new(50.0, 10.0), Vec2::new(20.0, 45.0)]), 0.0);
         b.mode = MaskMode::Difference;

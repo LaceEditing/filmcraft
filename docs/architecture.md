@@ -546,15 +546,17 @@ circular tangents, 4-point polygon = corner vertices, the pen draws arbitrary ve
 with different vertex counts hold). Feather, Opacity and Expansion are ordinary float parameters.
 
 - **Coverage** (`render::mask`): the path is flattened (≤ 0.05 working px chord error); the
-  signed distance to the polygon (nonzero winding) plus Expansion goes through a falloff of width
-  max(Feather, 1) centred on the edge (linear = exact box-filtered antialiasing at Feather 0,
-  blending into smoothstep as Feather grows). Masks combine top to bottom with Add / Subtract /
-  Intersect / Lighten / Darken / Difference; Inverted and Opacity apply per mask.
+  signed distance to the polygon (nonzero winding) plus Expansion gives the hard coverage (a
+  one-pixel ramp: exact box-filtered antialiasing), and Feather blurs that plane with a Gaussian
+  of σ = 0.362 × Feather, as Premiere Pro does (a square corner falls to a quarter). Masks
+  combine top to bottom with Add / Subtract / Intersect / Lighten / Darken / Difference; Inverted
+  and Opacity apply per mask, after the feather.
 - **Semantics.** A masked effect is `lerp(original, effected, coverage)` per premultiplied channel
   (the effect only applies inside); Opacity masks scale the clip's layer before Motion, so they
   follow the clip's transform. Adjustment-layer masks are in sequence pixels.
-- **GPU.** `filmcraft-gpu::GpuMask` evaluates the same coverage and mix in WGSL (compute), tested
-  to agree with the CPU within 3·10⁻⁶. Layers with masks are CPU-rendered images in frame plans.
+- **GPU.** `filmcraft-gpu::GpuMask` evaluates each mask's hard coverage in WGSL (compute) and
+  shares the feathering and combining (`render::mask::combine`) with the CPU, tested to agree
+  with it within 2·10⁻⁴. Layers with masks are CPU-rendered images in frame plans.
 - **Editing.** `masks.*` commands (add / remove / set / moveVertex / translate / addVertex /
   removeVertex / toggleVertexSmooth / roundCorners / select / list; `masks.add` takes a
   `cornerRadius` for a rounded rectangle); keyframe commands take `"mask": n`. The
