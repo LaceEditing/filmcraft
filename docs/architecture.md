@@ -222,13 +222,15 @@ file ──► codecs (MP4/MOV, MKV, audio)        demux + decode, GOP-aware see
 ```
 
 - **How layers mix (Premiere Pro 27.0's rules, measured).** Images stay in linear-light
-  premultiplied f32, but where two pictures mix the mix follows Premiere: a Normal layer below
-  full opacity mixes on a 2.4 power of the encoded values (Premiere's Composite in Linear Color,
-  `blend::curve_mix`), Cross Dissolve mixes the encoded values themselves (`blend::code_lerp`,
-  `Blend::MixCode` on the GPU), Film Dissolve and Dip to Black mix on the 2.4 curve, the other
-  blend modes on encoded values. The measured dissolves ease in and out
-  (`transitions::video_progress`). The GPU draws a Normal layer below full opacity with
-  `fs_blend`, which reads the accumulator under it.
+  premultiplied f32, but where two pictures mix the mix follows Premiere: a Normal layer mixes on
+  a 2.4 power of the encoded values (Premiere's Composite in Linear Color, `blend::curve_mix`),
+  both below full opacity and at its partly covered pixels (soft edges, a 75 % title background,
+  shadows), Cross Dissolve and Cross Dissolve (Legacy) mix the encoded values themselves
+  (`blend::code_lerp`, `Blend::MixCode` on the GPU), Film Dissolve and Dip to Black mix on the
+  2.4 curve, the other blend modes on encoded values. The measured dissolves ease in and out
+  (`transitions::video_progress`). The GPU draws a Normal layer with `fs_blend`, which reads the
+  accumulator under it (the first layer drawn into a cleared target, with nothing under it, is
+  plain "over"); its Push transition mixes over a copy of the canvas the same way.
 - **Sources.** `media::MediaSource` yields `video_frame(FrameRequest)` and
   `audio(start, frames, rate)` in media time. Sources are `Send + Sync` and shared by monitors,
   thumbnails, playback and export. The engine's `MediaPool` creates one per project item, lazily,
@@ -551,9 +553,11 @@ with different vertex counts hold). Feather, Opacity and Expansion are ordinary 
   of σ = 0.362 × Feather, as Premiere Pro does (a square corner falls to a quarter). Masks
   combine top to bottom with Add / Subtract / Intersect / Lighten / Darken / Difference; Inverted
   and Opacity apply per mask, after the feather.
-- **Semantics.** A masked effect is `lerp(original, effected, coverage)` per premultiplied channel
-  (the effect only applies inside); Opacity masks scale the clip's layer before Motion, so they
-  follow the clip's transform. Adjustment-layer masks are in sequence pixels.
+- **Semantics.** A masked effect is `lerp(original, effected, coverage)` on the encoded values
+  (`blend::code_lerp`, as Premiere Pro 2027 mixes a masked Tint; the effect only applies inside);
+  Opacity masks scale the clip's layer before Motion, so they follow the clip's transform.
+  Adjustment-layer masks are in sequence pixels, and an adjustment layer's opacity and masks
+  still weigh its picture on linear light (`mask::mix_linear`, not measured).
 - **GPU.** `filmcraft-gpu::GpuMask` evaluates each mask's hard coverage in WGSL (compute) and
   shares the feathering and combining (`render::mask::combine`) with the CPU, tested to agree
   with it within 2·10⁻⁴. Layers with masks are CPU-rendered images in frame plans.

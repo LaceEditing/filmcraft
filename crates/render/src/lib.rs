@@ -344,10 +344,26 @@ fn seq_canvas(project: &Project, seq: &Sequence, t: Tick, opts: RenderOptions, s
     // (a nested sequence's captions are part of its picture: see `base_layer`)
     if opts.captions {
         for o in caption_overlays(seq, t, w, h) {
-            o.composite_onto(&mut canvas.get().px, w, h);
+            draw_caption(canvas.get(), &o);
         }
     }
     canvas
+}
+
+/// A caption overlay drawn onto `canvas` as a Normal layer (`blend::composite_at`), as the frame
+/// plan draws it; the part off the canvas is left out.
+fn draw_caption(canvas: &mut Image, o: &filmcraft_captions::burn::Overlay) {
+    let (sx, sy) = (usize::try_from(-o.x).unwrap_or(0), usize::try_from(-o.y).unwrap_or(0));
+    if sx >= o.w || sy >= o.h || o.px.len() != o.w.saturating_mul(o.h).saturating_mul(4) {
+        return;
+    }
+    let (w, h) = (o.w - sx, o.h - sy);
+    let px: Vec<f32> = (sy..o.h).flat_map(|y| o.px.get((y * o.w + sx) * 4..(y + 1) * o.w * 4).unwrap_or(&[]).iter().copied()).collect();
+    if px.len() != w * h * 4 {
+        return;
+    }
+    let src = Image { w, h, px };
+    blend::composite_at(canvas, &src, usize::try_from(o.x).unwrap_or(0), usize::try_from(o.y).unwrap_or(0), 1.0, Blend::Normal);
 }
 
 fn is_adjustment(project: &Project, item: &TrackItem) -> bool {
@@ -398,7 +414,7 @@ fn adjustment_layer(project: &Project, seq: &Sequence, item: &TrackItem, t: Tick
     if bl == Blend::Normal {
         // The adjusted picture replaces the original instead of being drawn over it: what
         // Transform or Basic 3D leave empty shows nothing of the untransformed picture (#1524).
-        mask::mix(&mut adj, below, &cov);
+        mask::mix_linear(&mut adj, below, &cov);
     } else {
         mask::scale_by(&mut adj, &cov);
     }

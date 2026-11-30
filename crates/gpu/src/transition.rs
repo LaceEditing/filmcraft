@@ -22,22 +22,31 @@ impl PushStage {
                 module: &shader,
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: super::ACCUM_FORMAT,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                // (no fixed-function blending: the shader mixes over a copy of the canvas, on
+                // Premiere's linear light as `blend::curve_mix`)
+                targets: &[Some(wgpu::ColorTargetState { format: super::ACCUM_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
             }),
             multiview_mask: None,
             cache: None,
         });
         Self { pipeline }
     }
+}
 
+/// The canvas a transition is drawn onto: its texture and view, and a texture of the same size
+/// and format to copy it into (what the transition mixes over).
+pub(crate) struct Canvas<'a> {
+    pub texture: &'a wgpu::Texture,
+    pub view: &'a wgpu::TextureView,
+    pub backdrop: &'a wgpu::Texture,
+    pub backdrop_view: &'a wgpu::TextureView,
+}
+
+impl PushStage {
     pub fn draw(
         &self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
-        canvas: &wgpu::TextureView,
+        canvas: &Canvas<'_>,
         inputs: [&wgpu::TextureView; 2],
         size: (u32, u32),
         effect: &EffectInstance,
@@ -62,11 +71,18 @@ impl PushStage {
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(inputs[0]) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(inputs[1]) },
                 wgpu::BindGroupEntry { binding: 2, resource: uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(canvas.backdrop_view) },
             ],
         });
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("push") });
+        // what the transition mixes over
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo { texture: canvas.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyTextureInfo { texture: canvas.backdrop, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+        );
         {
-            let mut pass = super::accum_pass(&mut encoder, canvas, wgpu::LoadOp::Load);
+            let mut pass = super::accum_pass(&mut encoder, canvas.view, wgpu::LoadOp::Load);
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &bind, &[]);
             pass.draw(0..3, 0..1);

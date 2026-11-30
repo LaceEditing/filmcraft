@@ -110,9 +110,12 @@ pub const MIX_CODE_INDEX: u32 = 27;
 /// values (mean error 0.22 code values over a 17 x 17 grid of levels; the sRGB curve, 1.35).
 pub const MIX_GAMMA: f32 = 2.4;
 
-/// Whether a layer at `opacity` in `mode` mixes on Premiere's linear light ([`curve_mix`]).
+/// Whether a layer at `opacity` in `mode` mixes on Premiere's linear light ([`curve_mix`]): every
+/// Normal layer. Its partly covered pixels mix that way too, whatever its Opacity (Premiere Pro
+/// 2027: a title's 75 % black background over grey 128 gives 72, the 2.4 mix; FilmCraft's sRGB mix
+/// gave 66), and a fully covered pixel or one with nothing under it comes out as plain "over".
 pub fn mixes_on_curve(mode: Blend, opacity: f32) -> bool {
-    mode == Blend::Normal && opacity < 1.0 && opacity > 0.0
+    mode == Blend::Normal && opacity > 0.0
 }
 
 /// `v` within 0..1, a NaN as 0.
@@ -426,10 +429,15 @@ mod tests {
 
     #[test]
     fn normal_over() {
+        // a half-covered pixel mixes on Premiere's curve; an opaque one replaces what is under it
         let mut d = Image::filled(2, 1, [0.5, 0.0, 0.0, 1.0]);
         let s = Image::filled(2, 1, [0.0, 0.25, 0.0, 0.5]);
         composite(&mut d, &s, 1.0, Blend::Normal);
-        assert_eq!(d.get(0, 0), [0.25, 0.25, 0.0, 1.0]);
+        assert_eq!(d.get(0, 0), curve_mix([0.5, 0.0, 0.0, 1.0], [0.0, 0.25, 0.0, 0.5]));
+        assert_eq!(d.get(0, 0)[3], 1.0);
+        let mut d = Image::filled(1, 1, [0.5, 0.0, 0.0, 1.0]);
+        composite(&mut d, &Image::filled(1, 1, [0.0, 0.25, 0.0, 1.0]), 1.0, Blend::Normal);
+        assert_eq!(d.get(0, 0), [0.0, 0.25, 0.0, 1.0]);
     }
 
     /// Premiere Pro 27.0's own pixels (the compositing kit: a grey ramp at 25, 50 and 75 % over
@@ -465,6 +473,22 @@ mod tests {
         let mut d = Image::filled(1, 1, [0.0; 4]);
         composite(&mut d, &Image::filled(1, 1, [0.5, 0.25, 0.0, 1.0]), 0.5, Blend::Normal);
         assert_eq!(d.get(0, 0), [0.25, 0.125, 0.0, 0.5]);
+    }
+
+    /// A layer's partly covered pixels mix on the same curve at full Opacity: Premiere Pro 2027
+    /// draws a title's 75 % black background over grey 128 as 72 (FilmCraft's sRGB mix: 66).
+    #[test]
+    fn partly_covered_pixels_mix_as_premieres_do() {
+        let lin = |v: f32| srgb_to_linear(v / 255.0);
+        let mut d = Image::filled(1, 1, [lin(128.0), lin(128.0), lin(128.0), 1.0]);
+        composite(&mut d, &Image::filled(1, 1, [0.0, 0.0, 0.0, 0.75]), 1.0, Blend::Normal);
+        let got = (linear_to_srgb(d.get(0, 0)[0]) * 255.0).round() as i32;
+        assert!((got - 72).abs() <= 1, "{got}");
+        // white text's half-covered edge over black: the curve, not the sRGB mix
+        let mut d = Image::filled(1, 1, [0.0, 0.0, 0.0, 1.0]);
+        composite(&mut d, &Image::filled(1, 1, [0.5, 0.5, 0.5, 0.5]), 1.0, Blend::Normal);
+        let got = (linear_to_srgb(d.get(0, 0)[0]) * 255.0).round() as i32;
+        assert_eq!(got, (255.0 * 0.5f32.powf(1.0 / MIX_GAMMA)).round() as i32);
     }
 
     /// Premiere's Cross Dissolve mixes the encoded values: red and blue half way are 0.5 encoded.

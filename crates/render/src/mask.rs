@@ -193,11 +193,25 @@ pub fn effect_coverage(masks: &[Mask], t: Tick, px_scale: f32, w: usize, h: usiz
     coverage(&prepare(masks, t, px_scale), w, h)
 }
 
-/// `img = lerp(original, img, cov)` on premultiplied pixels.
+/// A masked effect's picture: `img` (the effect applied) mixed into `original` by `cov`, on the
+/// encoded values as Premiere Pro 2027 mixes it (`blend::code_lerp`): at a Tint's feathered mask
+/// edge over orange, its red and blue give the same coverage only on code values (0.02 apart;
+/// 0.20 on linear light, which FilmCraft used before).
 pub fn mix(img: &mut Image, original: &Image, cov: &[f32]) {
     img.px.par_chunks_mut(4).zip(original.px.par_chunks(4)).zip(cov.par_iter()).for_each(|((p, o), &c)| {
-        for k in 0..4 {
-            p[k] = o[k] + (p[k] - o[k]) * c;
+        if let (Ok(e), Ok(o)) = (<[f32; 4]>::try_from(&*p), <[f32; 4]>::try_from(o)) {
+            p.copy_from_slice(&crate::blend::code_lerp(o, e, c));
+        }
+    });
+}
+
+/// `img = lerp(original, img, cov)` on premultiplied linear light: an adjustment layer's opacity
+/// and masks weighing its picture against the one under it (not measured against Premiere yet;
+/// a masked effect on a clip mixes on code values, [`mix`]).
+pub fn mix_linear(img: &mut Image, original: &Image, cov: &[f32]) {
+    img.px.par_chunks_mut(4).zip(original.px.par_chunks(4)).zip(cov.par_iter()).for_each(|((p, o), &c)| {
+        for (v, o) in p.iter_mut().zip(o) {
+            *v = o + (*v - o) * c;
         }
     });
 }
@@ -330,6 +344,22 @@ mod tests {
         let e = mask(MaskPath::ellipse(Vec2::new(200.0, 160.0), Vec2::new(120.0, 80.0)), 150.0);
         let c = effect_coverage(&[e], Tick(0), 1.0, 400, 320).unwrap();
         assert!(c[160 * 400 + 80] < 0.45, "on the edge: {}", c[160 * 400 + 80]);
+    }
+
+    /// A masked effect mixes into the clip on code values (Premiere Pro 2027's masked Tint):
+    /// half way between orange (230, 120, 40) and its tint (grey 143.77) is their mean in levels.
+    #[test]
+    fn a_masked_effect_mixes_on_code_values() {
+        let lin = |v: f32| filmcraft_color::srgb_to_linear(v / 255.0);
+        let original = Image::filled(1, 1, [lin(230.0), lin(120.0), lin(40.0), 1.0]);
+        let mut img = Image::filled(1, 1, [lin(143.77), lin(143.77), lin(143.77), 1.0]);
+        mix(&mut img, &original, &[0.5]);
+        let got = img.get(0, 0);
+        for (k, (o, t)) in [(230.0, 143.77), (120.0, 143.77), (40.0, 143.77)].into_iter().enumerate() {
+            let level = filmcraft_color::linear_to_srgb(got[k]) * 255.0;
+            assert!((level - (o + t) / 2.0).abs() < 0.05, "{k}: {level}");
+        }
+        assert_eq!(got[3], 1.0);
     }
 
     #[test]

@@ -77,10 +77,9 @@ impl GpuMask {
         }
         let cov = self.coverage(masks, w, h)?;
         let mut out = effected.to_vec();
+        // (on the encoded values, as `filmcraft_render::mask::mix`)
         for ((p, o), c) in out.as_chunks_mut::<4>().0.iter_mut().zip(original.as_chunks::<4>().0).zip(&cov) {
-            for (v, o) in p.iter_mut().zip(o) {
-                *v = o + (*v - o) * c;
-            }
+            *p = filmcraft_render::blend::code_lerp(*o, *p, *c);
         }
         Some(out)
     }

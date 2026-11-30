@@ -412,8 +412,8 @@ fn fs_blend(in: VOut) -> @location(0) vec4<f32> {
     if sa <= 0.0 {
         discard;
     }
-    // Normal below full opacity: mixed on Premiere's linear light, a 2.4 power of the encoded
-    // values (`blend::curve_mix`)
+    // Normal: mixed on Premiere's linear light, a 2.4 power of the encoded values
+    // (`blend::curve_mix`), for its partly covered pixels and any opacity
     if mode == 0u {
         let ao = sa + da - sa * da;
         let ms = pow(clamp(linear_to_srgb(sp.rgb / sa), vec3(0.0), vec3(1.0)), vec3(2.4));

@@ -2,6 +2,28 @@ struct Params { image: vec4<f32>, direction: vec4<f32> }
 @group(0) @binding(0) var a: texture_2d<f32>;
 @group(0) @binding(1) var b: texture_2d<f32>;
 @group(0) @binding(2) var<uniform> params: Params;
+@group(0) @binding(3) var under: texture_2d<f32>;
+
+fn srgb_to_linear(v: vec3<f32>) -> vec3<f32> {
+    let lo = v / 12.92;
+    let hi = pow((max(v, vec3(0.0)) + 0.055) / 1.055, vec3(2.4));
+    return select(hi, lo, v <= vec3(0.04045));
+}
+fn linear_to_srgb(v: vec3<f32>) -> vec3<f32> {
+    let hi = 1.055 * pow(max(v, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055;
+    return select(hi, v * 12.92, v <= vec3(0.0031308));
+}
+// premultiplied `s` over `d`, the colours mixed on Premiere's linear light (`blend::curve_mix`)
+fn curve_over(d: vec4<f32>, s: vec4<f32>) -> vec4<f32> {
+    let sa = s.a; let da = d.a;
+    if sa <= 0.0 { return d; }
+    if da <= 0.0 || sa >= 1.0 { return s + d * (1.0 - sa); }
+    let ao = sa + da - sa * da;
+    let ms = pow(clamp(linear_to_srgb(s.rgb / sa), vec3(0.0), vec3(1.0)), vec3(2.4));
+    let mb = pow(clamp(linear_to_srgb(d.rgb / da), vec3(0.0), vec3(1.0)), vec3(2.4));
+    let m = (sa * ms + (1.0 - sa) * da * mb) / ao;
+    return vec4(srgb_to_linear(pow(clamp(m, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.4))) * ao, ao);
+}
 
 @vertex
 fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -41,6 +63,10 @@ fn eased(q: f32) -> f32 {
 }
 @fragment
 fn fs(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+    return curve_over(textureLoad(under, vec2<i32>(at.xy), 0), push(at));
+}
+
+fn push(at: vec4<f32>) -> vec4<f32> {
     let p = params.image.z;
     if p <= 0.0 { return pixel(0u,vec2<u32>(at.xy)); }
     if p >= 1.0 { return pixel(1u,vec2<u32>(at.xy)); }

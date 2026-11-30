@@ -44,8 +44,17 @@ fn mixed(a: &Image, b: &Image, p: f32, lerp: fn([f32; 4], [f32; 4], f32) -> [f32
     out
 }
 
+/// Premultiplied "over" on linear light (the legacy transitions' own; a Normal layer now mixes its
+/// partly covered pixels on Premiere's curve, `blend::curve_mix`).
 fn over(dst: &mut Image, src: &Image) {
-    crate::blend::composite(dst, src, 1.0, crate::blend::Blend::Normal);
+    dst.px.par_chunks_mut(4).zip(src.px.par_chunks(4)).for_each(|(d, s)| {
+        if let (Some(&sa), true) = (s.get(3), d.len() == 4 && s.len() == 4) {
+            let k = 1.0 - sa;
+            for (dv, sv) in d.iter_mut().zip(s) {
+                *dv = sv + *dv * k;
+            }
+        }
+    });
 }
 
 fn shifted(img: &Image, dx: f64, dy: f64) -> Image {
