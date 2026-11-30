@@ -137,11 +137,11 @@ pub(crate) fn mapping(id: &str) -> Option<Mapping> {
             preroll: |_, _| 0.1,
             apply: |d, e, t| ignore(d.set_param("semitones", (f(e, "semitones", t) + f(e, "cents", t) / 100.0).clamp(-12.0, 12.0))),
         },
+        // Premiere's own detector (`audio_dsp::effects::SingleBandCompressor`, fitted to its renders)
         "single_band_compressor" => Mapping {
-            dsp: "compressor",
+            dsp: "single_band_compressor",
             preroll: |e, t| (f(e, "release", t) as f64 / 1000.0 * 5.0).clamp(0.05, 3.0),
             apply: |d, e, t| {
-                set_if_changed(d, "knee", 0.0);
                 for id in ["threshold", "ratio", "attack", "release"] {
                     set_if_changed(d, id, f(e, id, t));
                 }

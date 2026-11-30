@@ -19,7 +19,7 @@ pub(crate) mod util;
 pub(crate) use channel::{Amplify, Balance, ChannelVolume, Invert, Route, Routing};
 pub(crate) use declick::ClickRemover;
 pub(crate) use dynamics::Gate;
-pub use dynamics::{Compressor, Limiter};
+pub use dynamics::{Compressor, Limiter, SingleBandCompressor};
 pub(crate) use eq::{ParametricEq, SimpleEq};
 pub use essential::DeEsser;
 pub(crate) use essential::{DeReverb, SpeechEnhance, StereoWidth};
@@ -81,6 +81,7 @@ static REGISTRY: &[EffectInfo] = &[
     entry!("parametric_eq", "Parametric Equalizer", Filter, ParametricEq),
     entry!("simple_eq", "Simple 3-Band EQ", Filter, SimpleEq),
     entry!("compressor", "Compressor", Dynamics, Compressor),
+    entry!("single_band_compressor", "Single-band Compressor", Dynamics, SingleBandCompressor),
     entry!("gate", "Expander / Gate", Dynamics, Gate),
     entry!("limiter", "Hard Limiter", Dynamics, Limiter),
     entry!("delay", "Delay", Time, Delay),

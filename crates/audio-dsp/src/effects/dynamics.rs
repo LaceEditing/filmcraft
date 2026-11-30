@@ -155,6 +155,130 @@ impl AudioEffect for Compressor {
 
 // ---------------------------------------------------------------------------------------------
 
+/// Premiere Pro's Single-band Compressor, fitted to Premiere Pro 2027's renders (a 1 kHz burst
+/// stepping between -30 and -6 dBFS through twelve attack x release pairs at -30 dB 8:1, ratios
+/// 2 and 30, and -16 dB 8:1 with attack 5 / release 100, the setting of 636 of the 684 in Lace's
+/// finished edits). A stereo-linked peak follower (attack [`SBC_DETECT_ATTACK`] x Attack, release
+/// a fixed [`SBC_DETECT_RELEASE_MS`]) drives a hard-knee curve; the gain factor (linear, not dB)
+/// follows it with [`SBC_GAIN_ATTACK`] x Attack and [`SBC_GAIN_RELEASE`] x Release, then a second
+/// one-pole of [`SBC_GAIN_SMOOTH`] x Attack. Mean error 0.30 dB over the kit's envelopes (attack 5
+/// / release 100: 0.17 / 0.12 dB). The shared [`Compressor`] (Dynamics Processing's) settled 0.6
+/// to 1.2 dB high and was up to 12 dB off in time against these renders.
+pub struct SingleBandCompressor {
+    pv: ParamValues,
+    sr: f32,
+    threshold: f32,
+    ratio: f32,
+    detect_attack: f32,
+    detect_release: f32,
+    gain_attack: f32,
+    gain_release: f32,
+    gain_smooth: f32,
+    makeup: Smoothed,
+    /// The detector's level (linear peak).
+    env: f32,
+    /// The gain factor and its second, smoothed stage.
+    gain: f32,
+    smooth: f32,
+}
+
+/// See [`SingleBandCompressor`].
+pub const SBC_DETECT_ATTACK: f32 = 0.0067;
+/// See [`SingleBandCompressor`].
+pub const SBC_DETECT_RELEASE_MS: f32 = 2.99;
+/// See [`SingleBandCompressor`].
+pub const SBC_GAIN_ATTACK: f32 = 0.423;
+/// See [`SingleBandCompressor`].
+pub const SBC_GAIN_RELEASE: f32 = 0.4805;
+/// See [`SingleBandCompressor`].
+pub const SBC_GAIN_SMOOTH: f32 = 0.2685;
+
+impl SingleBandCompressor {
+    pub const PARAMS: &'static [ParamSpec] = &[
+        ParamSpec::new("threshold", "Threshold", -60.0, 0.0, -20.0, Unit::Decibels),
+        ParamSpec::new("ratio", "Ratio", 1.0, 30.0, 4.0, Unit::Ratio),
+        ParamSpec::new("attack", "Attack", 0.0, 500.0, 10.0, Unit::Milliseconds),
+        ParamSpec::new("release", "Release", 0.0, 5000.0, 100.0, Unit::Milliseconds),
+        ParamSpec::new("makeup", "Output Gain", -30.0, 30.0, 0.0, Unit::Decibels),
+    ];
+
+    pub fn new(sample_rate: f32, _channels: usize) -> Self {
+        let mut s = SingleBandCompressor {
+            pv: ParamValues::new(Self::PARAMS),
+            sr: sample_rate,
+            threshold: 0.0,
+            ratio: 1.0,
+            detect_attack: 0.0,
+            detect_release: 0.0,
+            gain_attack: 0.0,
+            gain_release: 0.0,
+            gain_smooth: 0.0,
+            makeup: Smoothed::with_ms(1.0, sample_rate, 20.0),
+            env: 0.0,
+            gain: 1.0,
+            smooth: 1.0,
+        };
+        s.apply_params(true);
+        s
+    }
+
+    fn apply_params(&mut self, snap: bool) {
+        let (attack, release) = (self.pv.v("attack"), self.pv.v("release"));
+        self.threshold = self.pv.v("threshold");
+        self.ratio = self.pv.v("ratio").max(1.0);
+        self.detect_attack = coef(SBC_DETECT_ATTACK * attack, self.sr);
+        self.detect_release = coef(SBC_DETECT_RELEASE_MS, self.sr);
+        self.gain_attack = coef(SBC_GAIN_ATTACK * attack, self.sr);
+        self.gain_release = coef(SBC_GAIN_RELEASE * release, self.sr);
+        self.gain_smooth = coef(SBC_GAIN_SMOOTH * attack, self.sr);
+        self.makeup.set(db_to_gain(self.pv.v("makeup")));
+        if snap {
+            self.makeup.snap();
+        }
+    }
+
+    /// The gain factor the curve asks for at a detected level (linear peak).
+    fn target(&self, level: f32) -> f32 {
+        let db = lin_db(level);
+        if db > self.threshold { db_to_gain((1.0 / self.ratio - 1.0) * (db - self.threshold)) } else { 1.0 }
+    }
+}
+
+impl AudioEffect for SingleBandCompressor {
+    param_plumbing!("single_band_compressor");
+    fn transfer_db(&self, band: usize, input_db: f32) -> Option<f32> {
+        (band == 0).then(|| compressor_curve(input_db, self.threshold, self.ratio, 0.0) + self.pv.v("makeup"))
+    }
+    fn reset(&mut self) {
+        self.makeup.snap();
+        self.env = 0.0;
+        self.gain = 1.0;
+        self.smooth = 1.0;
+    }
+    fn process(&mut self, channels: &mut [&mut [f32]]) {
+        let n = block_len(channels);
+        for i in 0..n {
+            let peak = channels.iter().map(|ch| ch[i].abs()).fold(0.0f32, f32::max);
+            let c = if peak > self.env { self.detect_attack } else { self.detect_release };
+            self.env = c * self.env + (1.0 - c) * peak;
+            let target = self.target(self.env);
+            let c = if target < self.gain { self.gain_attack } else { self.gain_release };
+            self.gain = c * self.gain + (1.0 - c) * target;
+            self.smooth = self.gain_smooth * self.smooth + (1.0 - self.gain_smooth) * self.gain;
+            // (a NaN or infinity in the input leaves the state usable)
+            if !self.env.is_finite() || !self.gain.is_finite() || !self.smooth.is_finite() {
+                self.reset();
+            }
+            let g = self.smooth * self.makeup.tick();
+            for ch in channels.iter_mut() {
+                ch[i] *= g;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+
 /// Downward expander / noise gate with hold (ratio ≥ 10 behaves as a gate).
 pub struct Gate {
     pv: ParamValues,
@@ -484,6 +608,41 @@ mod tests {
     use crate::testutil::*;
 
     const SR: f32 = 48000.0;
+
+    /// Premiere Pro 2027's Single-band Compressor on a 1 kHz tone stepping from -30 to -6 dBFS
+    /// and back (-30 dB 8:1, attack 10, release 100): its per-millisecond peaks, within 1 dB.
+    #[test]
+    fn single_band_compressor_follows_premieres_envelope() {
+        let mut c = SingleBandCompressor::new(SR, 2);
+        for (k, v) in [("threshold", -30.0), ("ratio", 8.0), ("attack", 10.0), ("release", 100.0)] {
+            c.set_param(k, v);
+        }
+        c.reset();
+        let n = (SR * 1.5) as usize;
+        let amp = |i: usize| if (24000..48000).contains(&i) { db_to_gain(-6.0) } else { db_to_gain(-30.0) };
+        let mut l: Vec<f32> = (0..n).map(|i| amp(i) * (std::f32::consts::TAU * 1000.0 * i as f32 / SR).sin()).collect();
+        let mut r = l.clone();
+        c.process(&mut [&mut l, &mut r]);
+        let at = |t_ms: f32| {
+            let i = (t_ms / 1000.0 * SR) as usize;
+            lin_db(l[i..i + 48].iter().fold(0.0f32, |m, v| m.max(v.abs())))
+        };
+        // (ms from the step, Premiere's peak dB)
+        for (t, want) in
+            [(500.0 + 10.0, -17.27), (500.0 + 20.0, -24.69), (500.0 + 300.0, -26.75), (1000.0 + 20.0, -40.8), (1000.0 + 50.0, -34.3), (1000.0 + 120.0, -30.9)]
+        {
+            let got = at(t);
+            assert!((got - want).abs() < 1.0, "{t} ms: {got:.2} dB, Premiere {want}");
+        }
+        // a NaN in the input does not stick
+        let mut bad = vec![f32::NAN, 0.5, 0.5];
+        let mut bad_r = bad.clone();
+        c.process(&mut [&mut bad, &mut bad_r]);
+        let mut ok = vec![0.01f32; 8];
+        let mut ok_r = ok.clone();
+        c.process(&mut [&mut ok, &mut ok_r]);
+        assert!(ok.iter().all(|v| v.is_finite()));
+    }
 
     #[test]
     fn compressor_static_curve() {
