@@ -288,6 +288,57 @@ fn roll_moves_the_whole_graphic() {
     assert!(ink_box(&img0).is_none(), "off screen at the start");
 }
 
+/// A title's background is its ink padded by Background Size on every side, as Premiere Pro
+/// 2027 draws it (12 px around "Hamburg" at the default 12). Before, FilmCraft padded the line
+/// box: the H's side bearing and the font's ascent made it 10 px wider and 22 px taller.
+#[test]
+fn a_title_background_pads_its_ink() {
+    let plain = new_text_layer("HELLO", Vec2::new(100.0, 150.0), 60.0);
+    let mut backed = plain.clone();
+    set(&mut backed, "background", ParamValue::Bool(true));
+    set(&mut backed, "background_opacity", ParamValue::Float(100.0));
+    set(&mut backed, "background_size", ParamValue::Float(10.0));
+    let draw = |e: &EffectInstance| {
+        let mut img = Image::new(400, 200);
+        render_graphic_layers(std::slice::from_ref(e), Tick::ZERO, (400, 200), &Affine::IDENTITY, &mut img);
+        ink_box(&img).unwrap()
+    };
+    let (ink, bg) = (draw(&plain), draw(&backed));
+    let pads = [ink[0] as i64 - bg[0] as i64, ink[1] as i64 - bg[1] as i64, bg[2] as i64 - ink[2] as i64, bg[3] as i64 - ink[3] as i64];
+    assert!(pads.iter().all(|p| (9..=11).contains(p)), "ink {ink:?} box {bg:?} pads {pads:?}");
+}
+
+/// A title's shadow as Premiere Pro 2027 draws it: Blur 20 is a Gaussian of σ 2 (it fades out
+/// within about 6 px of the letters), and Size 10 spreads the shape 5 px. Before: σ 6.7 and 10 px.
+#[test]
+fn a_title_shadow_blurs_and_spreads_as_premieres() {
+    let plain = new_text_layer("HELLO", Vec2::new(100.0, 150.0), 60.0);
+    let shadowed = |size: f64, blur: f64| {
+        // (the fill casts it: the shadow is what lies outside the letters)
+        let mut e = plain.clone();
+        set(&mut e, "shadow", ParamValue::Bool(true));
+        set(&mut e, "shadow_opacity", ParamValue::Float(100.0));
+        set(&mut e, "shadow_distance", ParamValue::Float(0.0));
+        set(&mut e, "shadow_size", ParamValue::Float(size));
+        set(&mut e, "shadow_blur", ParamValue::Float(blur));
+        let mut img = Image::new(400, 200);
+        render_graphic_layers(&[e], Tick::ZERO, (400, 200), &Affine::IDENTITY, &mut img);
+        img
+    };
+    let mut text = Image::new(400, 200);
+    render_graphic_layers(std::slice::from_ref(&plain), Tick::ZERO, (400, 200), &Affine::IDENTITY, &mut text);
+    let ink = ink_box(&text).unwrap();
+    // Size 10, no blur: 5 px more on every side
+    let grown = ink_box(&shadowed(10.0, 0.0)).unwrap();
+    let pads = [ink[0] as i64 - grown[0] as i64, ink[1] as i64 - grown[1] as i64, grown[2] as i64 - ink[2] as i64, grown[3] as i64 - ink[3] as i64];
+    assert!(pads.iter().all(|p| (4..=6).contains(p)), "ink {ink:?} shadow {grown:?} pads {pads:?}");
+    // Blur 20: next to the H's left stem a few pixels out, the shadow has all but faded
+    let soft = shadowed(0.0, 20.0);
+    let y = (ink[1] + ink[3]) / 2;
+    let at = |dx: usize| soft.get(ink[0] - dx, y)[3];
+    assert!(at(1) > 0.2 && at(7) < 0.02, "{} {}", at(1), at(7));
+}
+
 #[test]
 fn text_layer_renders_white_text_at_position() {
     let e = new_text_layer("HELLO", Vec2::new(100.0, 150.0), 60.0);

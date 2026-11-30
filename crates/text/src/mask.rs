@@ -176,20 +176,43 @@ fn box_pass(src: &[f32], dst: &mut [f32], lines: Lines, r: usize) {
 
 /// Blur a mask with three box passes per axis (≈ Gaussian of standard deviation `sigma`).
 pub fn blur(m: &Mask, sigma: f32) -> Mask {
-    if sigma < 0.3 || m.w == 0 || m.h == 0 {
+    // (NaN and anything below a third of a pixel leave it as it is)
+    if !(sigma >= 0.3) || m.w == 0 || m.h == 0 {
         return m.clone();
     }
-    // box radius for 3 passes ≈ sigma * sqrt(3)
-    let r = ((sigma * sigma + 1.0).sqrt().round() as usize).max(1);
+    // beyond a few mask sizes every radius gives the same (flat) result
+    let sigma = sigma.min(m.w.max(m.h).max(8) as f32 * 2.0);
     let mut a = m.a.clone();
     let mut b = vec![0.0f32; a.len()];
-    for _ in 0..3 {
+    for r in box_radii(sigma) {
         box_pass(&a, &mut b, Lines { stride: 1, count: m.w, lanes: m.h, lane_stride: m.w }, r);
         std::mem::swap(&mut a, &mut b);
         box_pass(&a, &mut b, Lines { stride: m.w, count: m.h, lanes: m.w, lane_stride: 1 }, r);
         std::mem::swap(&mut a, &mut b);
     }
     Mask { w: m.w, h: m.h, a }
+}
+
+/// Radii of three box passes whose variances add up to (nearly) `sigma`²: the two widths around
+/// the ideal one, as many of each as comes closest. One radius for all three passes, as before,
+/// overshot small sigmas by up to a pixel (2.45 for 2).
+fn box_radii(sigma: f32) -> [usize; 3] {
+    const N: f32 = 3.0;
+    let ideal = (12.0 * sigma * sigma / N + 1.0).sqrt();
+    let mut lo = ideal.floor().max(1.0) as i64;
+    if lo % 2 == 0 {
+        lo -= 1;
+    }
+    let lo = lo.max(1);
+    let hi = lo + 2;
+    let (l, s) = (lo as f32, sigma * sigma);
+    let small = ((12.0 * s - N * l * l - 4.0 * N * l - 3.0 * N) / (-4.0 * l - 4.0)).round().clamp(0.0, N) as usize;
+    let r = |w: i64| usize::try_from((w - 1) / 2).unwrap_or(0);
+    let mut out = [r(hi); 3];
+    for v in out.iter_mut().take(small) {
+        *v = r(lo);
+    }
+    out
 }
 
 /// Shift a mask by whole pixels (content moving out is dropped).
@@ -203,6 +226,21 @@ pub fn offset(m: &Mask, dx: i32, dy: i32) -> Mask {
 mod tests {
     use super::*;
     use crate::raster::{Path, fill};
+
+    /// The three passes' variances add up to the sigma asked for (within a few tenths of a pixel
+    /// even at small sigmas, where one rounded radius for all passes overshot by up to a pixel).
+    #[test]
+    fn box_passes_make_the_sigma_asked_for() {
+        for sigma in [1.0f32, 2.0, 3.3, 8.0, 25.0, 100.0] {
+            let var: f32 = box_radii(sigma).iter().map(|&r| (((2 * r + 1) * (2 * r + 1)) as f32 - 1.0) / 12.0).sum();
+            assert!((var.sqrt() - sigma).abs() < 0.35_f32.max(sigma * 0.03), "{sigma}: {}", var.sqrt());
+        }
+        // NaN and tiny sigmas leave the mask as it is
+        let mut m = Mask::new(4, 4);
+        m.a[5] = 1.0;
+        assert_eq!(blur(&m, f32::NAN).a, m.a);
+        assert_eq!(blur(&m, 0.1).a, m.a);
+    }
 
     #[test]
     fn distance_transform_is_euclidean() {

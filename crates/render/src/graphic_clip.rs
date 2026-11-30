@@ -493,6 +493,14 @@ fn paint_mixed_gradient(input: MixedGradient<'_>) {
     }
 }
 
+/// A title's shadow, as Premiere Pro 2027 draws it: Blur is a Gaussian of σ = this × Blur, and
+/// Size spreads the shape by half its value (fitted to its renders over grey: Blur 20 and 80
+/// within 0.02 levels on average; Size 10 grows the shadow 5 px a side). FilmCraft's earlier σ
+/// of Blur / 3 spread a soft shadow over three times as far.
+pub const SHADOW_BLUR_SIGMA: f32 = 0.1;
+/// See [`SHADOW_BLUR_SIGMA`].
+pub const SHADOW_SPREAD: f32 = 0.5;
+
 /// Rasterise one layer with layer→device transform `m`, clipped to a `cw`×`ch` canvas.
 pub fn raster_layer(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option<LayerRaster> {
     if !spec.enabled || spec.transform.opacity <= 0.0 {
@@ -544,11 +552,14 @@ pub fn raster_layer(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option
     if let Some(sh) = &ap.shadow {
         // the offset is in layer space, so it turns and scales with the layer
         shadow_dev = (m[0] * sh.offset.0 + m[2] * sh.offset.1, m[1] * sh.offset.0 + m[3] * sh.offset.1);
-        let grow = (sh.size + sh.blur) * s + 2.0;
+        let grow = (sh.size * SHADOW_SPREAD + 3.0 * SHADOW_BLUR_SIGMA * sh.blur) * s + 2.0;
         bb = union(bb, [bb[0] + shadow_dev.0 - grow, bb[1] + shadow_dev.1 - grow, bb[2] + shadow_dev.0 + grow, bb[3] + shadow_dev.1 + grow]);
     }
     // clip to the canvas, keeping enough margin for blur to read content just outside it
-    let margin = ap.shadow.as_ref().map_or(2.0, |sh| (sh.blur + sh.size) * s + shadow_dev.0.abs().max(shadow_dev.1.abs()) + 2.0);
+    let margin = ap
+        .shadow
+        .as_ref()
+        .map_or(2.0, |sh| (3.0 * SHADOW_BLUR_SIGMA * sh.blur + sh.size * SHADOW_SPREAD) * s + shadow_dev.0.abs().max(shadow_dev.1.abs()) + 2.0);
     let x0 = bb[0].floor().max(-margin) as i32;
     let y0 = bb[1].floor().max(-margin) as i32;
     let x1 = bb[2].ceil().min(cw as f32 + margin) as i32;
@@ -577,8 +588,11 @@ pub fn raster_layer(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option
         StrokeCoverage { cover: &cover, text: text.as_deref(), outline: outline.as_ref(), transform: m, origin: (x0, y0), scale: s, filled: ap.fill.is_some() };
     let strokes: Vec<_> = ap.strokes.iter().map(|stroke| stroke_cover.prepare(stroke)).collect();
     let outer = |k: u32| k != 1 && k != 2;
+    // Premiere pads its ink, the glyphs' own outlines (Premiere Pro 2027: Background Size on
+    // every side of them, within a pixel), not the line box with its side bearings and ascent
+    let ink = text.as_ref().and_then(|l| render::layout_path(l, &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]).bounds()).map_or(lb, |b| [b.0, b.1, b.2, b.3]);
     let bg = ap.background.map(|(c, pad, r)| {
-        let p = filmcraft_text::Path::round_rect(lb[0] - pad, lb[1] - pad, lb[2] + pad, lb[3] + pad, r).transformed(m);
+        let p = filmcraft_text::Path::round_rect(ink[0] - pad, ink[1] - pad, ink[2] + pad, ink[3] + pad, r).transformed(m);
         let mut bm = Mask::new(w, h);
         fill_into(&p, &mut bm, -x0 as f32, -y0 as f32);
         (bm, c)
@@ -593,10 +607,10 @@ pub fn raster_layer(spec: &LayerSpec, m: &Xform, cw: usize, ch: usize) -> Option
             u.max_with(bm);
         }
         if sh.size > 0.0 {
-            u = mask::stroke(&u, sh.size * s, StrokeKind::Outer);
+            u = mask::stroke(&u, sh.size * SHADOW_SPREAD * s, StrokeKind::Outer);
         }
         let u = mask::offset(&u, shadow_dev.0.round() as i32, shadow_dev.1.round() as i32);
-        let u = mask::blur(&u, sh.blur * s / 3.0);
+        let u = mask::blur(&u, SHADOW_BLUR_SIGMA * sh.blur * s);
         over_mask(&mut px, &u, premul_linear(sh.color));
     }
     if let Some((bm, c)) = &bg {
